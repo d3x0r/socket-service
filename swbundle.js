@@ -2274,7 +2274,7 @@ JSOX.stringifier = function() {
 		// should check also for if any non ident in string...
 		if( s.includes( "\u{FEFF}" ) ) return (useQuote + JSOX.escape(s) +useQuote);
 		return ( ( s in keywords /* [ "true","false","null","NaN","Infinity","undefined"].find( keyword=>keyword===s )*/
-			|| /[0-9-]/.test(s[0])
+			|| /[0-9\-]/.test(s[0])
 			|| /[\n\r\t \[\]{}()<>\~!+*/.:,\-"'`]/.test( s ) )?(useQuote + JSOX.escape(s) +useQuote):s )
 	}
 
@@ -3005,8 +3005,8 @@ JSOX.stringifier = function() {
 		for( n = 0; n < l; n++ ) {
 			let index0 = decodings$1[buf[n*4]];
 			let index1 = (n*4+1)<buf.length?decodings$1[buf[n*4+1]]:-1;
-			let index2 = (index1>=0) && (n*4+2)<buf.length?decodings$1[buf[n*4+2]]:-1 ;
-			let index3 = (index2>=0) && (n*4+3)<buf.length?decodings$1[buf[n*4+3]]:-1 ;
+			let index2 = (index1>=0) && (n*4+2)<buf.length?decodings$1[buf[n*4+2]]:-1;
+			let index3 = (index2>=0) && (n*4+3)<buf.length?decodings$1[buf[n*4+3]]:-1;
 			if( index1 >= 0 )
 				out[n*3+0] = (( index0 ) << 2 | ( index1 ) >> 4);
 			if( index2 >= 0 )
@@ -3134,7 +3134,7 @@ function SaltyRNG(f, opt) {
 		available: 0,
 		used: 0,
 		total_bits : 0,
-		initialEntropy : "test",
+		initialEntropy : null,//"test",
 		save() {
 			return {
 				saltbuf: this.saltbuf.slice(0),
@@ -3273,10 +3273,13 @@ function SaltyRNG(f, opt) {
 		RNG.saltbuf.length = 0;
 			if (typeof (RNG.getSalt) === 'function') {
 				RNG.getSalt(RNG.saltbuf);
-				if( RNG.saltbuf.length )
+                        	if( RNG.entropy ) {
+					k12buf2.init();
+					k12buf2.update( RNG.entropy.slice( 0, 200 ) );
+                                }
+				if( RNG.saltbuf.length ) {
 					k12buf2.update( RNG.saltbuf );
-				//else console.log( "Skipped updating more salt?" );
-
+				}
 			}
 
 		if( k12buf2.squeezing() ) {
@@ -3284,7 +3287,8 @@ function SaltyRNG(f, opt) {
 		}else console.log( "Not squeezing so all is bad?" );
 		RNG.available = RNG.entropy.length * 8;
 		RNG.used = 0;
-	}	RNG.reset();
+	}	
+	RNG.reset();
 	return RNG;
 }
 
@@ -3314,14 +3318,9 @@ function utf8ToBytes(str) {
 function toBytes(data) {
     if (typeof data === 'string')
         data = utf8ToBytes(data);
-	 if (data instanceof Uint32Array) data = new Uint8Array( data );
     if (!(data instanceof Uint8Array))
         throw new TypeError(`Expected input type is Uint8Array (got ${typeof data})`);
     return data;
-}
-function assertNumber(n) {
-    if (!Number.isSafeInteger(n) || n < 0)
-        throw new Error(`Wrong positive integer: ${n}`);
 }
 const u32 = (arr) => new Uint32Array(arr.buffer, arr.byteOffset, Math.floor(arr.byteLength / 4));
 //import { toBytes, wrapConstructorWithOpts, assertNumber, u32, } from './utils.js';
@@ -3329,81 +3328,9 @@ const u32 = (arr) => new Uint32Array(arr.buffer, arr.byteOffset, Math.floor(arr.
 
 class Hash {
     // Safe version that clones internal state
-    clone() {
-        return this._cloneInto();
-    }
-}
-function assertBytes(bytes, ...lengths) {
-    if (!(bytes instanceof Uint8Array))
-        throw new TypeError('Expected Uint8Array');
-    if (lengths.length > 0 && !lengths.includes(bytes.length))
-        throw new TypeError(`Expected Uint8Array of length ${lengths}, not of length=${bytes.length}`);
-}
-function assertExists(instance, checkFinished = true) {
-    if (instance.destroyed)
-        throw new Error('Hash instance has been destroyed');
-    if (checkFinished && instance.finished)
-        throw new Error('Hash#digest() has already been called');
-}
-function assertOutput(out, instance) {
-    assertBytes(out);
-    const min = instance.outputLen;
-    if (out.length < min) {
-        throw new Error(`digestInto() expects output buffer of length at least ${min}`);
-    }
 }
 
 
-//import { Hash, u32, toBytes, wrapConstructor, wrapConstructorWithOpts, assertBytes, assertNumber, assertExists, assertOutput, } from './utils.js';
-const u64= {
-    U32_MASK64 : 2n ** 32n - 1n
-    ,fromBig(n, le = false) {
-        if (le)
-            return { h: Number(n & u64.U32_MASK64), l: Number((n >> 32n) & u64.U32_MASK64) };
-        return { h: Number((n >> 32n) & u64.U32_MASK64) | 0, l: Number(n & u64.U32_MASK64) | 0 };
-    }
-    , split(lst, le = false) {
-        let [Ah, Al] = [new Uint32Array(lst.length), new Uint32Array(lst.length)];
-        for (let i = 0; i < lst.length; i++) {
-            const { h, l } = u64.fromBig(lst[i], le);
-            [Ah[i], Al[i]] = [h, l];
-        }
-        return [Ah, Al];
-    }
-    , toBig : (h, l) => (BigInt(h >>> 0) << 32n) | BigInt(l >>> 0)
-// for Shift in [0, 32)
-    , shrSH : (h, l, s) => h >>> s
-    , shrSL : (h, l, s) => (h << (32 - s)) | (l >>> s)
-// Right rotate for Shift in [1, 32)
-    , rotrSH : (h, l, s) => (h >>> s) | (l << (32 - s))
-    , rotrSL : (h, l, s) => (h << (32 - s)) | (l >>> s)
-// Right rotate for Shift in (32, 64), NOTE: 32 is special case.
-    , rotrBH : (h, l, s) => (h << (64 - s)) | (l >>> (s - 32))
-    , rotrBL : (h, l, s) => (h >>> (s - 32)) | (l << (64 - s))
-// Right rotate for shift=:=32 (just swaps l&h)
-    , rotr32H : (h, l) => l
-    , rotr32L : (h, l) => h
-// Left rotate for Shift in [1, 32)
-//    , rotlSH : (h, l, s) => (h << s) | (l >>> (32 - s))
-//    , rotlSL : (h, l, s) => (l << s) | (h >>> (32 - s))
-// Left rotate for Shift in (32, 64), NOTE: 32 is special case.
-//    , rotlBH : (h, l, s) => (l << (s - 32)) | (h >>> (64 - s))
-//    , rotlBL : (h, l, s) => (h << (s - 32)) | (l >>> (64 - s))
-// JS uses 32-bit signed integers for bitwise operations which means we cannot
-// simple take carry out of low bit sum by shift, we need to use division.
-    , add(Ah, Al, Bh, Bl) {
-        const l = (Al >>> 0) + (Bl >>> 0);
-        return { h: (Ah + Bh + ((l / 2 ** 32) | 0)) | 0, l: l | 0 }
-    }
-// Addition with more than 2 elements
-    , add3L : (Al, Bl, Cl) => (Al >>> 0) + (Bl >>> 0) + (Cl >>> 0)
-    , add3H : (low, Ah, Bh, Ch) => (Ah + Bh + Ch + ((low / 2 ** 32) | 0)) | 0
-    , add4L : (Al, Bl, Cl, Dl) => (Al >>> 0) + (Bl >>> 0) + (Cl >>> 0) + (Dl >>> 0)
-    , add4H : (low, Ah, Bh, Ch, Dh) => (Ah + Bh + Ch + Dh + ((low / 2 ** 32) | 0)) | 0
-    , add5L : (Al, Bl, Cl, Dl, El) => (Al >>> 0) + (Bl >>> 0) + (Cl >>> 0) + (Dl >>> 0) + (El >>> 0)
-    , add5H : (low, Ah, Bh, Ch, Dh, Eh) => (Ah + Bh + Ch + Dh + Eh + ((low / 2 ** 32) | 0)) | 0
-};
-Object.freeze( u64);
 
 // import * as u64 from './_u64.js';
 
@@ -3414,6 +3341,9 @@ const _2n = BigInt(2);
 const _7n = BigInt(7);
 const _256n = BigInt(256);
 const _0x71n = BigInt(0x71);
+const security = 128;
+const capacity = (2*security);
+
 for (let round = 0, R = _1n, x = 1, y = 0; round < 24; round++) {
     // Pi
     [x, y] = [y, (2 * x + 3 * y) % 5];
@@ -3429,11 +3359,26 @@ for (let round = 0, R = _1n, x = 1, y = 0; round < 24; round++) {
     }
     _SHA3_IOTA.push(t);
 }
-const [SHA3_IOTA_H, SHA3_IOTA_L] = u64.split(_SHA3_IOTA, true);
+
+const SHA3_IOTA_H = new Uint32Array(_SHA3_IOTA.length);
+const SHA3_IOTA_L = new Uint32Array(_SHA3_IOTA.length); 
+for (let i = 0; i < _SHA3_IOTA.length; i++) {
+		SHA3_IOTA_H[i] = Number((_SHA3_IOTA[i]) & (2n ** 32n - 1n));
+		SHA3_IOTA_L[i] = Number(((_SHA3_IOTA[i]) >> 32n) & (2n ** 32n - 1n));
+}
+
+
+function rightEncodeK12(n) {
+    const res = [];
+    for (; n > 0; n >>= 8)
+        res.unshift(n & 0xff);
+    res.push(res.length);
+    return new Uint8Array(res);
+}
 
 class Keccak extends Hash {
     // NOTE: we accept arguments in bytes instead of bits here.
-    constructor(blockLen, suffix, outputLen, enableXOF = false, rounds = 24) {
+    constructor(blockLen, suffix, outputLen, enableXOF = false, rounds = 12) {
         super();
         this.blockLen = blockLen;
         this.suffix = suffix;
@@ -3444,8 +3389,6 @@ class Keccak extends Hash {
         this.posOut = 0;
         this.finished = false;
         this.destroyed = false;
-        // Can be passed from user as dkLen
-        assertNumber(outputLen);
         // 1600 = 5x5 matrix of 64bit.  1600 bits === 200 bytes
         if (0 >= this.blockLen || this.blockLen >= 200)
             throw new Error('Sha3 supports only keccak-f1600 function');
@@ -3505,7 +3448,6 @@ class Keccak extends Hash {
         this.pos = 0;
     }
     update(data) {
-        assertExists(this);
         const { blockLen, state } = this;
         data = toBytes(data);
         const len = data.length;
@@ -3513,14 +3455,17 @@ class Keccak extends Hash {
             const take = Math.min(blockLen - this.pos, len - pos);
             for (let i = 0; i < take; i++)
                 state[this.pos++] ^= data[pos++];
-            if (this.pos === blockLen)
+            if (this.pos === blockLen) {
                 this.keccak();
+				}
         }
         return this;
     }
     finish() {
-        if (this.finished)
+        if (this.finished) {
+				console.log( "is already finished??" );
             return;
+			}
         this.finished = true;
         const { state, suffix, pos, blockLen } = this;
         // Do the padding
@@ -3531,14 +3476,13 @@ class Keccak extends Hash {
         this.keccak();
     }
     writeInto(out) {
-        assertExists(this, false);
-        assertBytes(out);
         this.finish();
         const bufferOut = this.state;
         const { blockLen } = this;
         for (let pos = 0, len = out.length; pos < len;) {
-            if (this.posOut >= blockLen)
+            if (this.posOut >= blockLen) {
                 this.keccak();
+				}
             const take = Math.min(blockLen - this.posOut, len - pos);
             out.set(bufferOut.subarray(this.posOut, this.posOut + take), pos);
             this.posOut += take;
@@ -3553,11 +3497,9 @@ class Keccak extends Hash {
         return this.writeInto(out);
     }
     xof(bytes) {
-        assertNumber(bytes);
         return this.xofInto(new Uint8Array(bytes));
     }
     digestInto(out) {
-        assertOutput(out, this);
         if (this.finished)
             throw new Error('digest() was already called');
         this.writeInto(out);
@@ -3571,87 +3513,67 @@ class Keccak extends Hash {
         this.destroyed = true;
         this.state.fill(0);
     }
-    _cloneInto(to) {
-        const { blockLen, suffix, outputLen, rounds, enableXOF } = this;
-        to || (to = new Keccak(blockLen, suffix, outputLen, enableXOF, rounds));
-        to.state32.set(this.state32);
-        to.pos = this.pos;
-        to.posOut = this.posOut;
-        to.finished = this.finished;
-        to.rounds = rounds;
-        // Suffix can change in cSHAKE
-        to.suffix = suffix;
-        to.outputLen = outputLen;
-        to.enableXOF = enableXOF;
-        to.destroyed = this.destroyed;
-        return to;
-    }
 }
 
-//import { Keccak } from './sha3.js';
-// NOTE: second modulo is necessary since we don't need to add padding if current element takes whole block
-// Personalization
+const toBytesOptional = (buf) => (buf !== undefined ? (toBytes)(buf) : new Uint8Array([]));
 
-// https://keccak.team/files/CSF-0.1.pdf
-// + https://github.com/XKCP/XKCP/tree/master/lib/high/Keccak/PRG
-class KeccakPRG extends Keccak {
-    constructor(capacity) {
-        assertNumber(capacity);
-        // Rho should be full bytes
-        if (capacity < 0 || capacity > 1600 - 10 || (1600 - capacity - 2) % 8)
-            throw new Error('KeccakPRG: Invalid capacity');
-        // blockLen = rho in bytes
-        super((1600 - capacity - 2) / 8, 0, 0, true);
-        this.rate = 1600 - capacity;
-        this.posOut = Math.floor((this.rate + 7) / 8);
-    }
-    keccak() {
-        // Duplex padding
-        this.state[this.pos] ^= 0x01;
-        this.state[this.blockLen] ^= 0x02; // Rho is full bytes
-        super.keccak();
-        this.pos = 0;
-        this.posOut = 0;
+class KangarooTwelve extends Keccak {
+    constructor(blockLen, leafLen, outputLen, rounds, opts) {
+        super(blockLen, 0x07, outputLen, true, rounds);
+        this.leafLen = leafLen;
+        this.chunkLen = 8192;
+        this.chunkPos = 0; // Position of current block in chunk
+        this.chunksDone = 0; // How many chunks we already have
+        const { personalization } = opts;
+        this.personalization = toBytesOptional(personalization);
     }
     update(data) {
-        super.update(data);
-        this.posOut = this.blockLen;
+        data = (toBytes)(data);
+        const { chunkLen, blockLen, leafLen, rounds } = this;
+        for (let pos = 0, len = data.length; pos < len;) {
+            if (this.chunkPos == chunkLen) {
+                if (this.leafHash)
+                    super.update(this.leafHash.digest());
+                else {
+                    this.suffix = 0x06; // Its safe to change suffix here since its used only in digest()
+                    super.update(new Uint8Array([3, 0, 0, 0, 0, 0, 0, 0]));
+                }
+                this.leafHash = new Keccak(blockLen, 0x0b, leafLen, false, rounds);
+                this.chunksDone++;
+                this.chunkPos = 0;
+            }
+            const take = Math.min(chunkLen - this.chunkPos, len - pos);
+            const chunk = data.subarray(pos, pos + take);
+            if (this.leafHash)
+                this.leafHash.update(chunk);
+            else
+                super.update(chunk);
+            this.chunkPos += take;
+            pos += take;
+        }
         return this;
     }
-    feed(data) {
-        return this.update(data);
+    finish() {
+        if (this.finished)
+            return;
+        const { personalization } = this;
+        this.update(personalization).update(rightEncodeK12(personalization.length));
+        // Leaf hash
+        if (this.leafHash) {
+            super.update(this.leafHash.digest());
+            super.update(rightEncodeK12(this.chunksDone));
+            super.update(new Uint8Array([0xff, 0xff]));
+        }
+        super.finish.call(this);
     }
-    finish() { }
-    digestInto(out) {
-        throw new Error('KeccakPRG: digest is not allowed, please use .fetch instead.');
-    }
-    fetch(bytes) {
-        return this.xof(bytes);
-    }
-    // Ensure irreversibility (even if state leaked previous outputs cannot be computed)
-    forget() {
-        if (this.rate < 1600 / 2 + 1)
-            throw new Error('KeccakPRG: rate too low to use forget');
-        this.keccak();
-        for (let i = 0; i < this.blockLen; i++)
-            this.state[i] = 0;
-        this.pos = this.blockLen;
-        this.keccak();
-        this.posOut = this.blockLen;
-    }
-    _cloneInto(to) {
-        const { rate } = this;
-        to || (to = new KeccakPRG(1600 - rate));
-        super._cloneInto(to);
-        to.rate = rate;
-        return to;
-    }
-    clone() {
-        return this._cloneInto();
+    destroy() {
+        super.destroy.call(this);
+        if (this.leafHash)
+            this.leafHash.destroy();
+        // We cannot zero personalization buffer since it is user provided and we don't want to mutate user input
+        this.personalization = EMPTY;
     }
 }
-const keccakprg = (capacity = 254) => new KeccakPRG(capacity);
-
 
 
 
@@ -3666,11 +3588,11 @@ function KangarooTwelveJS() {
 		realBuf : null,
 	};
 	let phase = 1;
-	data.k = keccakprg();
+	data.k = new KangarooTwelve((1600-capacity) / 8, 0, 0, 12, {});
 	var K12 = {
 		init() {
 			//data.k.forget()
-			data.k = keccakprg();			
+			data.k = new KangarooTwelve((1600-capacity) / 8, 0, 0, 12, {});			
 		},
 		drop() {
 			data.keybuf = null;
@@ -3680,7 +3602,6 @@ function KangarooTwelveJS() {
 		},
 		update(buf) {
 			phase = 2;
-			//console.log( "FEEDING JS SRG:", buf );
 			if( buf instanceof Array ) {
 				if( "number" === typeof buf[0] ) {
 					//buf = buf.join();
@@ -3695,13 +3616,13 @@ function KangarooTwelveJS() {
 					//console.log( "Buf join?", buf );
 				}
 			} 
-
 			data.k.update( buf );
 		},
 		final() {
 			//data.k.final();
 		},
-		squeeze(n) {			return data.k.fetch( n );
+		squeeze(n) {			
+			return data.k.xof(n);//data.k.fetch( n );
 		},
 		release(buf) {
 		},
@@ -3830,6 +3751,7 @@ SaltyRNG.Shuffler = Shuffler;
 const RNG= SaltyRNG( 
 	(saltbuf)=>saltbuf.push( new Date().toISOString() ));
 const RNG2 = SaltyRNG( getSalt2);
+RNG2.initialEntropy = null;
 
 
 let salt = null;
@@ -3842,10 +3764,10 @@ function getSalt2 (saltbuf) {
 
 SaltyRNG.id = function( s ) {
 	if( s !== undefined ) {
-		//salt = s;
+		salt = s;
 		RNG2.reset();
-		RNG2.feed( "\0\0\0\0");
-		RNG2.feed( s );
+		//RNG2.feed( "\0\0\0\0");
+		//RNG2.feed( s );
 		// this is an ipv6 + UUID
 		return base64ArrayBuffer( RNG2.getBuffer(8*(16+16)) );
 	}
