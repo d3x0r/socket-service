@@ -120,7 +120,7 @@ class WebSocket {
 		workerInterface.setUiLoader( this, false );
 	}
 	close(code,reason) {
-		console.log( "CLose socket from client side..." );
+		console.log( "CLose socket from client side...", code, reason );
 		l.worker.postMessage( {op:"close", id:this.socket, code, reason } );
 	}
 	newSocket(addr) {
