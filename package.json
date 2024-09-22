@@ -6,7 +6,7 @@
   "type": "module",
   "scripts": {
     "test": "echo \"Error: no test specified\" && exit 1",
-    "link": "npm link sack.vfs",
+    "link": "npm link sack.vfs jsox @d3x0r/srg2",
     "build": "rollup --format=esm --file=swbundle.js  --  sw.js"
   },
   "repository": {
@@ -18,16 +18,13 @@
     "fetch",
     "proxy"
   ],
-  "scripts": {
-    "link": "npm link sack.vfs jsox @d3x0r/srg2"
-  },
   "dependencies": {
-    "sack.vfs": "https://github.com/d3x0r/sack.vfs",
+    "sack.vfs": "latest",
+    "@d3x0r/srg2": "latest",
+    "jsox": "latest",
 	 "rollup": "latest"
   },
   "devDependencies": {
-    "@d3x0r/srg2": "^1.0.0",
-    "jsox": "latest"
   },
   "author": "d3x0r",
   "license": "MIT",

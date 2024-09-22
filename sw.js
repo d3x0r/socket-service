@@ -202,7 +202,9 @@ let found = null;
 					//console.log( "Just ignoreing?", client, client?client.uiSocket:null );
 				}
 			}
-			return fetch(event.request);
+			return fetch(event.request).catch( (err)=>{
+				console.log( "thrown error isn't caught by paernt?", err );
+			} );
 		})()
 	);
 }

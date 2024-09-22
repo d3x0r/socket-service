@@ -4541,7 +4541,9 @@ let found = null;
 					return p;
 				}
 			}
-			return fetch(event.request);
+			return fetch(event.request).catch( (err)=>{
+				console.log( "thrown error isn't caught by paernt?", err );
+			} );
 		})()
 	);
 }
