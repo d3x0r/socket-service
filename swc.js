@@ -151,7 +151,7 @@ class WebSocket {
 		}
 		console.log( "this message", typeof msg, msg.op, msg ) ;
 		if( msg.op === "addMethod" ) {
-                             try {
+			try {
 				const f = new AsyncFunction( "JSON", "config", "idGen", "Import", msg.code );
 				f.call( socket, JSOX, config, idGen, (n)=>import(n) ).then( ()=>{
 					console.log( "completed..." );
@@ -184,13 +184,13 @@ class WebSocket {
 			
 		} else if( msg.op === "status" ) {
 			if( this.cb )
-			    this.cb( msg.status );
+				this.cb( msg.status );
 			else
-                                 console.log( "Socket doesn't have a event cb? Status:", msg.status );
+				console.log( "Socket doesn't have a event cb? Status:", msg.status );
 		} else if( msg.op === "disconnect" ) {
-                        const socket = l.sockets.get( msg.id );
-     	                l.sockets.delete( msg.id );
-             	        this.on("disconnect");
+			const socket = l.sockets.get( msg.id );
+			l.sockets.delete( msg.id );
+			this.on("disconnect");
 		} else {
 			if( this.fw_message )
 				if( this.fw_message( socket, msg ) ) return;
@@ -269,7 +269,10 @@ function handleMessage(event) {
 			l.worker.postMessage( msg );
 		} else if( msg.op === "disconnect" ) {
 			const sock = l.sockets.get(msg.id );
-			sock.handleMessage( msg );
+			if( sock ) {
+				l.sockets.delete( msg.id );
+				sock.on("disconnect");
+			}
 		} else {
 			console.log("Unhandled Message:", msg);
 		}
