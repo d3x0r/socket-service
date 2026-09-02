@@ -12,7 +12,7 @@ export function handleRequest( req, res, serverOpts ) {
 	let filePath = req.url;
 	const npm_path = serverOpts.npmPath || ".";
 	// redirect this file's source so it can serve root content.
-	//console.log( "socket-service got a turn at:", req.url );
+	//console.log( "socket-service got a turn at:", req.url, npm_path );
 	if( req.url === '/socket-service-swbundle.js' ) filePath = npm_path+'/node_modules/@d3x0r/socket-service/swbundle.js'
 	else if( req.url === '/socket-service-swbundle.js.gz' ) filePath = npm_path+'/node_modules/@d3x0r/socket-service/swbundle.js.gz'
 	else if( req.url === '/socket-service-client.js' ) filePath = npm_path+'/node_modules/@d3x0r/socket-service/swc.js'

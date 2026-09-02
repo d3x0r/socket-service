@@ -24,7 +24,11 @@ This is the main service worker for socket services.  This is built into `swbund
 is served as `/socket-service-swbundle.js` such that it is able to catch requests for anywhere
 in the domain.
 
+## Live Demo?
 
+Not really, because this serves in a directory in a domain not the root of the domain... 
+
+https://app.d3x0r.org
 
 ## Changelog
 

@@ -12,22 +12,17 @@
 //import util from 'util'; 
 
 const _JSON=JSON; // in case someone does something like JSON=JSOX; we still need a primitive _JSON for internal stringification
+//if( "undefined" === typeof exports )
+//	var exports = {};
+
+/**
+ * JSOX container for all JSOX methods.
+ * @namespace
+ */
 const JSOX = {};
-//const JSOX = exports;
-//exports.JSOX = JSOX;
-
-JSOX.version = "1.2.120";
-
-//function privateizeEverything() {
-//const _DEBUG_LL = false;
-//const _DEBUG_PARSING = false;
-//const _DEBUG_STRINGIFY = false;
-//const _DEBUG_PARSING_STACK = false;
-//const _DEBUG_PARSING_NUMBERS = false;
-//const _DEBUG_PARSING_DETAILS = false;
-//const _DEBUG_PARSING_CONTEXT = false;
-//const _DEBUG_REFERENCES = false; // this tracks folling context stack when the components have not been completed.
-//const _DEBUG_WHITESPACE = false; 
+//const JSOX = (function ( JSOX ) {
+JSOX.JSOX = JSOX;
+JSOX.version = "1.2.125";
 const hasBigInt = (typeof BigInt === "function");
 const VALUE_UNDEFINED = -1;
 const VALUE_UNSET = 0;
@@ -104,19 +99,110 @@ const CONTEXT_CLASS_VALUE = 5;
 const CONTEXT_CLASS_FIELD_VALUE = 6;
 const keywords = {	["true"]:true,["false"]:false,["null"]:null,["NaN"]:NaN,["Infinity"]:Infinity,["undefined"]:undefined };
 
-/*
-Extend Date type with a nanosecond field.
-*/
+// The only legal adjacency between two values is a class tag -- `Tag{...}`, `Tag[...]`
+// or `Tag"..."` -- where the tag is an identifier or a quoted string, and the thing
+// carrying it is a container or a string.  A held value that is anything else (a
+// keyword, a number, a closed container) can neither name a class nor carry one, so
+// another value starting beside it is two values with no separator between them.
+const canTagOrBeTagged = ( value_type )=>( value_type === VALUE_UNSET
+                                        || value_type === VALUE_STRING );
+
+// An unquoted keyword is only a value until something continues it: `nullx` is the
+// identifier "nullx", not null with a stray `x`.  recoverIdent() is what puts the keyword
+// back as text; these are the value types it knows how to spell out again.
+const isKeywordValue = ( value_type )=>( value_type === VALUE_TRUE
+                                      || value_type === VALUE_FALSE
+                                      || value_type === VALUE_NULL
+                                      || value_type === VALUE_UNDEFINED
+                                      || value_type === VALUE_NAN
+                                      || value_type === VALUE_NEG_NAN
+                                      || value_type === VALUE_INFINITY
+                                      || value_type === VALUE_NEG_INFINITY );
+
+// whitespace, which ends a value without starting the next one.  Anything else
+// arriving where a value is already held begins a second value.
+const isWhitespace = ( cInt )=>( cInt === 32/*' '*/ || cInt === 9/*'\t'*/
+                              || cInt === 10/*'\n'*/ || cInt === 13/*'\r'*/
+                              || cInt === 0xFEFF/*ZWNBS*/
+                              || cInt === 0x2028/*LS*/ || cInt === 0x2029/*PS*/ );
+
+// The four ECMAScript line terminators.  A '//' or '#' comment ends at any of
+// them; the comment state has to test this itself, since it is skipping the
+// characters that isWhitespace() would otherwise see.
+const isLineTerminator = ( cInt )=>( cInt === 10/*'\n'*/ || cInt === 13/*'\r'*/
+                              || cInt === 0x2028/*LS*/ || cInt === 0x2029/*PS*/ );
+
+/**
+ * Extend Date type with a nanosecond field.
+ * @constructor
+ * @param {Date} original_date
+ * @param {Number} nanoseconds in milli-seconds of Date ( 0 to 1_000_000 )
+ */
 class DateNS extends Date {
 	constructor(a,b ) {
-		super(a);
+		// `a === undefined` rather than falsy: 0 is a legitimate argument (the epoch),
+		// and `super(undefined)` yields an Invalid Date rather than the current time.
+		if( a === undefined ) super();
+		else super(a);
 		this.ns = b||0;
-	}	
+	}
+	toString() {
+		return dateNSToLocalISO( this );
+	}
+	// `Z` is an offset of zero, not a statement about resolution, and ISO-8601 puts
+	// no limit on fractional digits -- so this keeps Date's UTC contract while
+	// carrying the full nanosecond fraction, trailing zeros trimmed.  Consumers that
+	// only handle milliseconds (databases among them) floor the extra digits rather
+	// than reject them.  JSON.stringify routes through here too, via Date's toJSON.
+	toISOString() {
+		const base = Date.prototype.toISOString.call( this ); // ...SS.mmmZ
+		const frac = ( base.slice( -4, -1 ) + dateNSPad6( this.ns ) ).replace( /0+$/, '' );
+		return base.slice( 0, -5 ) + ( frac ? '.' + frac : '' ) + 'Z';
+	}
+	// the same precision as a local wall clock plus its offset.  Note such strings do
+	// not sort lexicographically the way Z-normalized ones do -- with an offset, the
+	// fields before it are the local ones.
+	toLocalISOString() {
+		return dateNSToLocalISO( this );
+	}
+}
+
+function dateNSPad6(num) {
+	const norm = Math.floor(Math.abs(num));
+	return (norm < 100000 ? '0' : '') + (norm < 10000 ? '0' : '') + (norm < 1000 ? '0' : '') + (norm < 100 ? '0' : '') + (norm < 10 ? '0' : '') + norm;
+}
+
+function dateNSToLocalISO(this_) {
+	const tzo = -this_.getTimezoneOffset(),
+		dif = tzo >= 0 ? '+' : '-',
+		pad = function(num) {
+			const norm = Math.floor(Math.abs(num));
+			return (norm < 10 ? '0' : '') + norm;
+		},
+		pad3 = function(num) {
+			const norm = Math.floor(Math.abs(num));
+			return (norm < 100 ? '0' : '') + (norm < 10 ? '0' : '') + norm;
+		};
+	return this_.getFullYear() +
+		'-' + pad(this_.getMonth() + 1) +
+		'-' + pad(this_.getDate()) +
+		'T' + pad(this_.getHours()) +
+		':' + pad(this_.getMinutes()) +
+		':' + pad(this_.getSeconds()) +
+		'.' + pad3(this_.getMilliseconds()) + dateNSPad6(this_.ns) +
+		// the sign is already in `dif`; take the magnitude explicitly rather than
+		// leaning on pad()'s abs, since a negative tzo makes `tzo % 60` negative.
+		dif + pad(Math.abs(tzo) / 60) +
+		':' + pad(Math.abs(tzo) % 60);
 }
 
 JSOX.DateNS = DateNS;
 
 const contexts = [];
+/**
+ * get a context from stack (reuse contexts)
+ * @internal
+ */
 function getContext() {
 	let ctx = contexts.pop();
 	if( !ctx )
@@ -130,16 +216,37 @@ function getContext() {
 		      };
 	return ctx;
 }
+/**
+ * return a context to the stack (reuse contexts)
+ * @internal
+ */
 function dropContext(ctx) { 
 	contexts.push( ctx ); 
 }
+
+/**
+ * SACK jsox compatibility; hands maps to internal C++ code in other case.
+ * @internal
+ */
+JSOX.updateContext = function() {
+    //if( toProtoTypes.get( Map.prototype ) ) return;
+    //console.log( "Do init protoypes for new context objects..." );
+    //initPrototypes();
+};
 
 const buffers = [];
 function getBuffer() { let buf = buffers.pop(); if( !buf ) buf = { buf:null, n:0 }; else buf.n = 0; return buf; }
 function dropBuffer(buf) { buffers.push( buf ); }
 
 /**
- * @param {string} string 
+ * Provide minimal escapes for a string to be encapsulated as a JSOX string in quotes.
+ *
+ * The caller supplies the quotes, and may append the result in segments, so this
+ * cannot know which of the three quote characters will end up delimiting it; all
+ * three are escaped regardless.  A parser accepts a foreign quote unescaped -- and
+ * a raw newline in any quote style -- so this is conservative, not required.
+ *
+ * @param {string} string
  * @returns {string}
  */
 JSOX.escape = function(string) {
@@ -161,19 +268,104 @@ let toObjectTypes = new Map();
 let fromProtoTypes = new Map();
 let commonClasses = [];
 
-JSOX.reset = resetJSOX;
-
-function resetJSOX() {
+/**
+ * reset JSOX parser entirely; clears all type mappings
+ *
+ * @returns {void}
+ */
+JSOX.reset = function() {
 	toProtoTypes = new WeakMap();
 	toObjectTypes = new Map();
 	fromProtoTypes = new Map();
-	commonClasses = [];	
+	commonClasses = [];
+	// The pooled parse level is a stack pointer for re-entrant parse() calls, and only
+	// the "returned a value" exit pops it -- a parse that threw, or one that completed
+	// with no value, leaves it raised, so every later parse() runs on a different pooled
+	// parser.  That is the state a caller after a deliberate failure needs cleared, which
+	// is what this is for.
+	_parse_level = 0;
+};
+
+/**
+ * Placeholder standing in for a reference that could not be resolved while
+ * parsing -- either it pointed forward at something not built yet, or it pointed
+ * at an object still open, whose identity is not settled until its revive returns.
+ * Replaced by resolveDeferredRefs() once the value is complete.
+ * @internal
+ */
+class DeferredRef {
+	constructor( path, cause ) { this.path = path; this.cause = cause; }
 }
 
 /**
- * @param {(value:any)} [cb]
- * @param {(this: unknown, key: string, value: unknown) => any} [reviver] 
- * @returns {none}
+ * Second pass: once the value is complete, every reference path resolves by plain
+ * traversal from the root, so no context-stack guessing is required. Resolves each
+ * deferred path, then substitutes the placeholders wherever they landed.
+ * @internal
+ */
+function resolveDeferredRefs( root, refs, fixups ) {
+	const resolved = new Map();
+	const inProgress = new Set();
+
+	const deref = v => ( v instanceof DeferredRef ) ? resolveOne( v ) : v;
+
+	function resolveOne( ref ) {
+		if( resolved.has( ref ) ) return resolved.get( ref );
+		if( inProgress.has( ref ) )
+			throw new Error( "Reference path is circular through other references: " + ref.path );
+		inProgress.add( ref );
+		let obj = deref( root );
+		for( let i = 0; i < ref.path.length; i++ ) {
+			const key = ref.path[i];
+			if( obj === undefined || obj === null )
+				throw new Error( "Reference did not resolve: ref[" + ref.path + "]"
+				               + " -- nothing to index at position " + i + " ('" + key + "')" );
+			obj = deref( obj[key] );
+		}
+		if( obj === undefined )
+			throw new Error( "Reference did not resolve: ref[" + ref.path + "]"
+			               + " -- target is undefined" );
+		inProgress.delete( ref );
+		resolved.set( ref, obj );
+		return obj;
+	}
+
+	for( const ref of refs ) resolveOne( ref );
+
+	// Write each placeholder back where it was actually stored. This is the reliable
+	// path: the walk below only reaches own enumerable properties, so anything held
+	// behind an accessor or in a private field is invisible to it.
+	if( fixups ) for( const f of fixups )
+		if( f.container[f.key] === f.ref ) f.container[f.key] = resolved.get( f.ref );
+
+	// Anything a custom reviver stored for itself is not reachable from the root --
+	// it may sit behind an accessor, a private field, or on an object the reviver
+	// built. Each placeholder remembers the accumulator it was created under, which
+	// is the object such a reviver was called on, so scan from there as well.
+	const seen = new Set();
+	function substitute( node ) {
+		if( !node || "object" !== typeof node || seen.has( node ) ) return;
+		seen.add( node );
+		const keys = Array.isArray( node ) ? node.keys() : Object.keys( node );
+		for( const k of keys ) {
+			const v = node[k];
+			if( v instanceof DeferredRef ) node[k] = resolved.get( v );
+			else substitute( v );
+		}
+	}
+	substitute( root );
+	for( const ref of refs ) substitute( ref.owner );
+
+	return ( root instanceof DeferredRef ) ? resolved.get( root ) : root;
+}
+
+/**
+ * Create a streaming parser.  Add data with parser.write(data); values that
+ * are found are dispatched to the callback.
+ *
+ * @param {(value:any) => void} [cb]
+ * @param {(this: any, key: string, value: any) => any} [reviver]
+ * @returns {JSOXParser}
 */
 JSOX.begin = function( cb, reviver ) {
 
@@ -192,8 +384,17 @@ JSOX.begin = function( cb, reviver ) {
 		status = true,
 		redefineClass = false,
 		negative = false,
+		// a '+' or '-' has been consumed and its number has not started yet; the sign
+		// belongs to the literal, so nothing may come between them
+		signPending = false,
 		result = null,
 		rootObject = null,
+		// references that could not be resolved while parsing, because they point
+		// at something still being built. Resolved in a second pass once the value
+		// is complete -- see resolveDeferredRefs().
+		deferredRefs = null,
+		// where each placeholder was stored, so it can be written back directly
+		deferredFixups = null,
 		elements = undefined,
 		context_stack = {
 			first : null,
@@ -213,20 +414,20 @@ JSOX.begin = function( cb, reviver ) {
 				this.length++;
 			},
 			pop() {
-				let result = this.last;
+				let r = this.last;
 				// through normal usage this line can never be used.
-				//if( !result ) return null;
-				if( !(this.last = result.prior ) ) this.first = null;
-				result.next = this.saved;
+				//if( !r ) return null;
+				if( !(this.last = r.prior ) ) this.first = null;
+				r.next = this.saved;
 				if( this.last ) this.last.next = null;
-				if( !result.next ) result.first = null;
-				this.saved = result;
+				if( !r.next ) r.first = null;
+				this.saved = r;
 				this.length--;
-				//_DEBUG_PARSING_CONTEXT && console.log( "popping context:", result.node );
-				return result.node;
+				//_DEBUG_PARSING_CONTEXT && console.log( "popping context:", r.node );
+				return r.node;
 			},
 			length : 0,
-			/*dump() {  // //_DEBUG_CONTEXT_STACK
+			dump() {  // //_DEBUG_CONTEXT_STACK
 				console.log( "STACK LENGTH:", this.length );
 				let cur= this.first;
 				let level = 0;
@@ -235,7 +436,7 @@ JSOX.begin = function( cb, reviver ) {
 					level++;
 					cur = cur.next;
 				}
-			}*/
+			}
 		},
 		classes = [],  // class templates that have been defined.
 		protoTypes = {},
@@ -263,11 +464,11 @@ JSOX.begin = function( cb, reviver ) {
 				this.last = recover;
 			},
 			shift() {
-				let result = this.first;
-				if( !result ) return null;
-				if( !(this.first = result.next ) ) this.last = null;
-				result.next = this.saved; this.saved = result;
-				return result.node;
+				let r = this.first;
+				if( !r ) return null;
+				if( !(this.first = r.next ) ) this.last = null;
+				r.next = this.saved; this.saved = r;
+				return r.node;
 			},
 			unshift(node) {
 				let recover = this.saved;
@@ -303,7 +504,7 @@ JSOX.begin = function( cb, reviver ) {
 		/**
 		 * Define a class that can be used to deserialize objects of this type.
 		 * @param {string} prototypeName 
-		 * @param {type} o 
+		 * @param {new ():any} o 
 		 * @param {(any)=>any} f 
 		 */
 		fromJSOX( prototypeName, o, f ) {
@@ -338,6 +539,7 @@ JSOX.begin = function( cb, reviver ) {
 		reset() {
 			word = WORD_POS_RESET;
 			status = true;
+			result = null;   // a blank parser has no pending value; an early out must not leak one
 			if( inQueue.last ) inQueue.last.next = inQueue.save;
 			inQueue.save = inQueue.first;
 			inQueue.first = inQueue.last = null;
@@ -356,6 +558,7 @@ JSOX.begin = function( cb, reviver ) {
 			val.name = null;
 			val.string = '';
 			val.className = null;
+			val.contains = null;
 			pos.line = 1;
 			pos.col = 1;
 			negative = false;
@@ -365,9 +568,29 @@ JSOX.begin = function( cb, reviver ) {
 			stringEscape = false;  // string stringEscape intro
 			cr_escaped = false;   // carraige return escaped
 			date_format = false;
-			//stringUnicode = false;  // reading \u
-			//unicodeWide = false;  // reading \u{} in string
-			//stringHex = false;  // reading \x in string
+			// The rest of the per-parse state, which reset() used to leave behind. A failed
+			// parse is exactly when a caller reaches for reset(), and `arrayType` surviving
+			// one made the parser unusable for arrays from then on: after
+			// `[f32[0123]]` threw, every later `[1,2]` threw the same stale
+			// "Invalid base64 payload in f32[...]" because the array was still being read as
+			// a typed array. (Objects kept working, which is what hid it.)
+			arrayType = -1;
+			gatheringNumber = false;
+			signPending = false;
+			redefineClass = false;
+			rootObject = null;
+			deferredRefs = null;
+			deferredFixups = null;
+			// ...and the string-escape sub-state, whose resets had been commented out here.
+			// A parse that failed part way through a \x or \u escape -- json6BadTest does
+			// exactly that with '\x1Z' -- left the parser reading hex indefinitely, so the
+			// next string in any later document died with
+			// "(escaped character, parsing hex of \x)".
+			stringUnicode = false;  // reading \u
+			unicodeWide = false;    // reading \u{} in string
+			stringHex = false;      // reading \x in string
+			hex_char = 0;
+			hex_char_len = 0;
 		},
 		usePrototype(className,protoType ) { protoTypes[className] = protoType; },
 		/**
@@ -378,8 +601,10 @@ JSOX.begin = function( cb, reviver ) {
 			let retcode;
 			if (typeof msg !== "string" && typeof msg !== "undefined") msg = String(msg);
 			if( !status ) throw new Error( "Parser is still in an error state, please reset before resuming" );
+
+			// result is set by _write in addition to its own return code
 			for( retcode = this._write(msg,false); retcode > 0; retcode = this._write() ) {
-				if( typeof reviver === 'function' ) (function walk(holder, key) {
+				const res = ( typeof reviver === 'function' )?(function walk(holder, key) {
 					let k, v, value = holder[key];
 					if (value && typeof value === 'object') {
 						for (k in value) {
@@ -394,8 +619,9 @@ JSOX.begin = function( cb, reviver ) {
 						}
 					}
 					return reviver.call(holder, key, value);
-				}({'': result}, ''));
-				result = cb( result );
+				}({'': result}, '')):result;
+				result = null;
+				cb( res );
 
 				if( retcode < 2 )
 					break;
@@ -403,21 +629,22 @@ JSOX.begin = function( cb, reviver ) {
 		},
 		/**
 		 * Parse a string and return the result.
+		 * @template T
 		 * @param {string} msg
 		 * @param {(key:string,value:any)=>any} [reviver]
-		 * @returns {any}
+		 * @returns {T}
 		 */
 		parse(msg,reviver) {
 			if (typeof msg !== "string") msg = String(msg);
 			this.reset();
 			const writeResult = this._write( msg, true );
 			if( writeResult > 0 ) {
-				let result = this.value();
-				if( ( "undefined" === typeof result ) && writeResult > 1 ){
+				let res = this.value();
+				if( ( "undefined" === typeof res ) && writeResult > 1 ){
 					throw new Error( "Pending value could not complete");
 				}
-	                
-				result = typeof reviver === 'function' ? (function walk(holder, key) {
+               
+				res = typeof reviver === 'function' ? (function walk(holder, key) {
 					let k, v, value = holder[key];
 					if (value && typeof value === 'object') {
 						for (k in value) {
@@ -432,8 +659,10 @@ JSOX.begin = function( cb, reviver ) {
 						}
 					}
 					return reviver.call(holder, key, value);
-				}({'': result}, '')) : result;
-				return result;
+				}({'': res}, '')) : res;
+				// value() above already took it; keep the same cleared state write() leaves
+				result = null;
+				return res;
 			}
 			this.finalError();
 			return undefined;
@@ -485,13 +714,27 @@ JSOX.begin = function( cb, reviver ) {
 						fp = localFromProtoTypes.get( val.className );
 						if( !fp )
 							fp = fromProtoTypes.get( val.className );
-						if( fp && fp.cb ) {
-							val.className = null;
-							return fp.cb.call( val.string );
-						} else {
-							// '[object Object]' throws this error.
-							throw new Error( "Double string error, no constructor for: new " + val.className + "("+val.string+")" )
-						}	
+						val.className = null;
+						// (a placeholder synthesized for an unknown `Tag{...}` seen earlier is not a registration)
+						if( fp && ( fp.cb || !fp.synthetic ) ) {
+							// `Tag"payload"` with a registered type. The constructor is always handed
+							// the payload, so a class that consumes it (RegExp, a reference type that
+							// resolves an id) is built from it; the reviver is then called on that
+							// instance with no field and the payload as `val` -- the same final-revive
+							// call `Tag{...}` gets -- so a class whose constructor ignores its argument
+							// still sees the string, and a reviver may keep `this` or return a replacement.
+							const inst = fp.protoCon ? new fp.protoCon( val.string ) : val.string;
+							if( fp.cb ) {
+								const r = fp.cb.call( inst, undefined, val.string );
+								return r === undefined ? inst : r;
+							}
+							return inst;
+						}
+						// `Tag"payload"` carrying a tag nobody registered. It is a valid construct,
+						// it just cannot be given any special treatment, so it degrades to its
+						// payload -- the same way an unregistered `Tag{...}` degrades to the plain
+						// object instead of throwing (contract A at the top of the 1.2.126 tests).
+						return val.string;
 					}
 					return val.string;
 				case VALUE_TRUE:
@@ -526,23 +769,55 @@ JSOX.begin = function( cb, reviver ) {
 					//_DEBUG_PARSING_DETAILS && console.log( "Array conversion:", arrayType, val.contains );
 					if( arrayType >= 0 ) {
 						let ab;
-						if( val.contains.length )
+						val.className = null;
+						if( val.contains.length ) {
+							// A base64 payload is a string token. A loose (unquoted) string
+							// cannot start with a digit -- that lexes as a number -- so the
+							// stringifier quotes any payload that does. Arriving here as a
+							// non-string therefore means the input was written in a form
+							// JSOX does not emit and cannot round-trip: `ab[1234]` is the
+							// number 1234, and `ab[0123]` is already 123 with the leading
+							// zero (a real base64 digit) destroyed. Decoding either would
+							// invent bytes, and returning empty hid the mistake, so refuse.
+							if( "string" !== typeof val.contains[0] )
+								throw new Error( "Invalid base64 payload in " + knownArrayTypeNames[arrayType]
+								               + "[...]; a payload starting with a digit must be quoted" );
 							ab = DecodeBase64( val.contains[0] );
+						}
 						else ab = DecodeBase64( val.string );
 						if( arrayType === 0 ) {
 							arrayType = -1;
 							return ab;
 						} else {
+							// The payload has to decode to a whole number of elements. Anything that
+							// emitted an f32 emitted a multiple of 4, so a remainder means the
+							// data is damaged. Saying that beats the constructor's own "byte
+							// length ... should be a multiple of 4", which never mentions the
+							// payload it came from.
+							const per = knownArrayTypes[arrayType].BYTES_PER_ELEMENT;
+							if( ab.byteLength % per )
+								throw new Error( "bad encoding for typed array data in "
+								               + knownArrayTypeNames[arrayType] + "[...]; " + ab.byteLength
+								               + " bytes is not a multiple of " + per );
 							const newab = new knownArrayTypes[arrayType]( ab );
 							arrayType = -1;
 							return newab;
 						}
 					} else if( arrayType === -2 ) {
+						// A reference may point at something that does not exist yet --
+						// a forward reference, or the object currently enclosing it, whose
+						// identity is not settled until its own revive returns. Those can
+						// only be resolved once the whole value is built, so hand back a
+						// placeholder and record the path for the second pass.
+						const deferPath = val.contains.slice();
+						try {
 						let obj = rootObject;
 						//let ctx = context_stack.first;
 						let lvl;
+						let lastResume = -1; // highest path index a recovery walk resumed from
 						//console.log( "Resolving Reference...", context_stack.length );
 						//console.log( "--elements and array", elements );
+						val.className = null;
 						
 						const pathlen = val.contains.length;
 						for( lvl = 0; lvl < pathlen; lvl++ ) {
@@ -634,21 +909,63 @@ JSOX.begin = function( cb, reviver ) {
 										p++;
 									}
 									//_DEBUG_REFERENCES && console.log( "Done with context stack...level", lvl, "p", p );
+									// The walk rewinds lvl so the for() above resumes at p.
+									// Each recovery must resume strictly further along than
+									// the last, or the same components get re-walked forever.
+									if( p <= lastResume )
+										throw new Error( "Path did not resolve properly:" + val.contains
+										               + " stalled at " + p + " (no progress)" );
+									lastResume = p;
 									if( p < pathlen )
 										lvl = p-1;
 									else lvl = p;
 								}
 								//_DEBUG_REFERENCES && console.log( "End of processing level:", lvl );
 							}
-							if( ("object" === typeof nextObj ) && !nextObj ) {
+							// `typeof undefined` is not "object"; a missing index yields
+							// undefined, which used to slip past here and let the outer
+							// for() rewind lvl forever (see lvl = p-1 above).
+							if( nextObj === undefined || nextObj === null ) {
 								throw new Error( "Path did not resolve properly:" +  val.contains + " at " + idx + '(' + lvl + ')' );
+							}
+							// A reference names something that already exists -- and only
+							// objects ever become references, since a primitive isn't unique
+							// enough to be worth one. Until this reference is replaced, the
+							// thing sitting in its slot is its own path array, so a path that
+							// lands there is naming the slot it is about to be stored in.
+							// `{a:ref["a"]}` is the same mistake as `const o = { a: o.a }`.
+							// The array form already failed this way, because elements are not
+							// pushed until close; the object form linked the field on open and
+							// so quietly resolved to itself, yielding the path array as data.
+							if( nextObj === val.contains ) {
+								throw new Error( "Reference points at the slot holding it: ref["
+								               + val.contains + "]" );
 							}
 							obj = nextObj;
 						}
 						//_DEBUG_PARSING && console.log( "Resulting resolved object:", obj );
 						//_DEBUG_PARSING_DETAILS && console.log( "SETTING MODE TO -3 (resolved -2)" );
 						arrayType = -3;
+						// It resolved, but if the target is still open its final identity
+						// isn't known yet -- its revive may hand back a different object
+						// than the accumulator we just found. Defer those too.
+						if( isStillOpen( obj ) ) {
+							const placeholder = new DeferredRef( deferPath, null );
+							placeholder.owner = elements;
+							if( !deferredRefs ) deferredRefs = [];
+							deferredRefs.push( placeholder );
+							return placeholder;
+						}
 						return obj;
+						} catch( err ) {
+							// couldn't resolve against what exists so far; defer it.
+							arrayType = -3;
+							const placeholder = new DeferredRef( deferPath, err );
+							placeholder.owner = elements;
+							if( !deferredRefs ) deferredRefs = [];
+							deferredRefs.push( placeholder );
+							return placeholder;
+						}
 					}
 					if( val.className ) { 
 						fp = localFromProtoTypes.get( val.className );
@@ -664,12 +981,52 @@ JSOX.begin = function( cb, reviver ) {
 				}
 			}
 
+			// A class-tagged array is linked into its parent when it opens, so that
+			// references can find it while it fills. That means the close paths below
+			// bypass convertValue(), which is where tag revival lives -- so they have
+			// to substitute the revived value back into the slot themselves.
+			// Returns undefined when there is nothing to revive.
+			// Remember where a placeholder was stored, so the second pass can write the
+			// resolved value straight back. Searching the finished tree instead would
+			// miss anything held behind an accessor or a private field.
+			function noteDeferred( ref, container, key ) {
+				if( !deferredFixups ) deferredFixups = [];
+				deferredFixups.push( { ref, container, key } );
+			}
+
+			// Is this object one of the containers currently being filled? Those are
+			// the current accumulator plus every container saved on the context stack.
+			function isStillOpen( obj ) {
+				if( !obj || "object" !== typeof obj ) return false;
+				if( obj === elements ) return true;
+				for( let ctx = context_stack.first; ctx; ctx = ctx.next )
+					if( ctx.node && ctx.node.elements === obj ) return true;
+				return false;
+			}
+
+			function reviveTaggedArray() {
+				if( !val.className ) return undefined;
+				let fp = localFromProtoTypes.get( val.className );
+				if( !fp )
+					fp = fromProtoTypes.get( val.className );
+				val.className = null;
+				if( fp && fp.cb ) return fp.cb.call( val.contains );
+				return undefined;
+			}
+
 			function arrayPush() {
 				//_DEBUG_PARSING && console.log( "PUSH TO ARRAY:", val );
 				if( arrayType == -3 )  {
 					//_DEBUG_PARSING && console.log(" Array type -3?", val.value_type, elements );
 					if( val.value_type === VALUE_OBJECT ) {
 						elements.push( val.contains );
+					} else if( val.value_type === VALUE_ARRAY ) {
+						const revived = reviveTaggedArray();
+						// the array was pushed when it opened; replace it in place
+						if( revived !== undefined ) {
+							const idx = elements.lastIndexOf( val.contains );
+							if( idx >= 0 ) elements[idx] = revived;
+						}
 					}
 					arrayType = -1; // next one should be allowed?
 					return;
@@ -680,17 +1037,43 @@ JSOX.begin = function( cb, reviver ) {
 					elements.push( undefined );
 					delete elements[elements.length-1];
 					break;
-				default:
-					elements.push( convertValue() );
+				default: {
+					const pushed = convertValue();
+					elements.push( pushed );
+					if( pushed instanceof DeferredRef )
+						noteDeferred( pushed, elements, elements.length - 1 );
+					// resolving a reference leaves arrayType at -3 ("already placed").
+					// That must not carry into the next element, or the early-out above
+					// silently drops whatever follows a reference in an array.
+					if( arrayType === -3 ) arrayType = -1;
 					break;
 				}
+				}
 				RESET_VAL();
+			}
+
+			// A positional class instance -- `author{"bob",1}` against `author{name,age}` --
+			// is matched to its definition by index.  One value past the end used to hand
+			// back `undefined`, which became a field literally named "undefined":
+			// `author{name} author{1,2}` parsed as {name:1,undefined:2}.  (sack dereferenced
+			// the missing entry instead and crashed outright.)
+			function nextClassField() {
+				if( elements && Object.keys( elements ).length > current_class_field )
+					throwError( "class body mixes named and positional values; fault while parsing;", cInt );
+				const name = current_class.fields[current_class_field++];
+				if( undefined === name )
+					throwError( "class field has no matching field definitions;", cInt );
+				return name;
 			}
 
 			function objectPush() {
 				if( arrayType === -3 && val.value_type === VALUE_ARRAY ) {
 					//console.log( "Array has already been set in object." );
 					//elements[val.name] = val.contains;
+					const revived = reviveTaggedArray();
+					// the array was set into the field when it opened; replace it there
+					if( revived !== undefined && elements[val.name] === val.contains )
+						elements[val.name] = revived;
 					RESET_VAL();
 					arrayType = -1;
 					return;
@@ -698,7 +1081,7 @@ JSOX.begin = function( cb, reviver ) {
 				if( val.value_type === VALUE_EMPTY ) return;
 				if( !val.name && current_class ) {
 					//_DEBUG_PARSING_DETAILS && console.log( "A Stepping current class field:", current_class_field, val.name );
-					val.name = current_class.fields[current_class_field++];
+					val.name = nextClassField();
 				}
 				let value = convertValue();
 
@@ -706,12 +1089,16 @@ JSOX.begin = function( cb, reviver ) {
 					//_DEBUG_PARSING_DETAILS && console.log( "SOMETHING SHOULD AHVE BEEN REPLACED HERE??", current_proto );
 					//_DEBUG_PARSING_DETAILS && console.log( "(need to do fromprototoypes here) object:", val, value );
 					value = current_proto.protoDef.cb.call( elements, val.name, value );
-					if( value ) elements[val.name] = value;
+					// undefined means "the reviver handled it"; 0/false/null/"" are
+					// values it asked to store, and used to be silently dropped here
+					if( value !== undefined ) elements[val.name] = value;
 					//elements = new current_proto.protoCon( elements );
 				}else {
 				        //_DEBUG_PARSING_DETAILS && console.log( "Default no special class reviver", val.name, value );
 					elements[val.name] = value;
 				}
+				if( elements[val.name] instanceof DeferredRef )
+					noteDeferred( elements[val.name], elements, val.name );
 				//_DEBUG_PARSING_DETAILS && console.log( "Updated value:", current_class_field, val.name, elements[val.name] );
 			
 				//_DEBUG_PARSING && console.log( "+++ Added object field:", val.name, elements, elements[val.name], rootObject );
@@ -721,9 +1108,17 @@ JSOX.begin = function( cb, reviver ) {
 			function recoverIdent(cInt) {
 				//_DEBUG_PARSING&&console.log( "Recover Ident char:", cInt, val, String.fromCodePoint(cInt), "word:", word );
 				if( word !== WORD_POS_RESET ) {
-					if( negative ) { 
-						//val.string += "-"; negative = false; 
-						throwError( "Negative outside of quotes, being converted to a string (would lose count of leading '-' characters)", cInt );
+					// A sign takes the token out of lazy-string territory: once a `-` is
+					// accepted, the only things it can still become are a number, Infinity or
+					// NaN -- the sign-binding rule below already refuses anything else after
+					// it.  So a signed token arriving here, to be spelled back out as text, is
+					// the same fault as `-123x`, and says so.  (It cannot become a string even
+					// in principle: a leading '-' does not start an identifier, and the count
+					// of leading '-' characters is not recoverable from `negative`, which is a
+					// toggle.)  Reached by a partial keyword -- `[-Infinit]`, `[-Na]`.
+					if( negative ) {
+						//val.string += "-"; negative = false;
+						throwError( "fault while parsing number;", cInt );
 					}
 					switch( word ) {
 					case WORD_POS_END:
@@ -732,9 +1127,12 @@ JSOX.begin = function( cb, reviver ) {
 						case VALUE_FALSE:  val.string += "false"; break
 						case VALUE_NULL:  val.string += "null"; break
 						case VALUE_INFINITY:  val.string += "Infinity"; break
-						case VALUE_NEG_INFINITY:  val.string += "-Infinity"; throwError( "Negative outside of quotes, being converted to a string", cInt ); break
+						// same rule one step later: the sign is folded into the value type by
+						// now (`negative` was cleared when the keyword completed), so these two
+						// are a *signed* token being continued -- `[-Infinityx]`, `[-NaN1]`
+						case VALUE_NEG_INFINITY:  throwError( "fault while parsing number;", cInt ); break
 						case VALUE_NAN:  val.string += "NaN"; break
-						case VALUE_NEG_NAN:  val.string += "-NaN"; throwError( "Negative outside of quotes, being converted to a string", cInt ); break
+						case VALUE_NEG_NAN:  throwError( "fault while parsing number;", cInt ); break
 						case VALUE_UNDEFINED:  val.string += "undefined"; break
 						case VALUE_STRING: break;
 						case VALUE_UNSET: break;
@@ -769,14 +1167,6 @@ JSOX.begin = function( cb, reviver ) {
 					case WORD_POS_INFINITY_5 : val.string += "Infin"; break;
 					case WORD_POS_INFINITY_6 : val.string += "Infini"; break;
 					case WORD_POS_INFINITY_7 : val.string += "Infinit"; break;
-					case WORD_POS_RESET : break;
-					case WORD_POS_FIELD : break;
-					case WORD_POS_AFTER_FIELD:
-					    //throwError( "String-keyword recovery fail (after whitespace)", cInt);
-					    break;
-					case WORD_POS_AFTER_FIELD_VALUE:
-					    throwError( "String-keyword recovery fail (after whitespace)", cInt );
-					    break;
 						//console.log( "Word context: " + word + " unhandled" );
 					}
 					val.value_type = VALUE_STRING;									
@@ -799,9 +1189,27 @@ JSOX.begin = function( cb, reviver ) {
 					}
 
 					if( cInt == 44/*','*/ || cInt == 125/*'}'*/ || cInt == 93/*']'*/ || cInt == 58/*':'*/ )
-						throwError( "Invalid character near identifier", cInt );
-					else //if( typeof cInt === "number")
+						;// just don't add these, they are the next token that caused a revive to happen
+					else { //if( typeof cInt === "number")
+						// Whitespace has already closed the previous token (WORD_POS_AFTER_FIELD),
+						// so this character begins a new one: the closed token is the class tag and
+						// the new string starts here.  Appending instead merged the two, but only
+						// for a payload whose first letter starts a keyword, since that is what
+						// diverts here -- `[a thing]` became tag "at" payload "hing", while the
+						// ordinary split path gave `[a bcd]` tag "a" payload "bcd".
+						if( word === WORD_POS_AFTER_FIELD || word === WORD_POS_AFTER_FIELD_VALUE ) {
+							if( val.className ) {
+								status = false;
+								throwError( "too many strings in a row; fault while parsing;", cInt );
+							}
+							getProto();                   // promotes val.string to className if registered
+							if( !val.className )          // unregistered: it is still the tag
+								val.className = val.string;
+							val.string = '';
+							word = WORD_POS_END;
+						}
 						val.string += str;
+					}
 				}
 				//console.log( "VAL STRING IS:", val.string, str );
 			}
@@ -980,6 +1388,7 @@ JSOX.begin = function( cb, reviver ) {
 					str = buf.charAt(_n);
 					let cInt = buf.codePointAt(n++);
 					if( cInt >= 256 ) { 
+							pos.col -= n - _n;
 							n = _n; // put character back in queue to process.
 							break;
 					} else {
@@ -989,6 +1398,16 @@ JSOX.begin = function( cb, reviver ) {
 						pos.col++;
 						// leading zeros should be forbidden.
 						if( cInt >= 48/*'0'*/ && cInt <= 57/*'9'*/ ) {
+							// A digit still has to be legal in the radix that was written.
+							// Number() gives NaN for the whole literal when it is not, so
+							// `0b12` came back as NaN rather than as an error.
+							if( fromHex
+							 && ( ( ( val.string[1] === 'b' || val.string[1] === 'B' ) && cInt > 49/*'1'*/ )
+							   || ( ( val.string[1] === 'o' || val.string[1] === 'O' ) && cInt > 55/*'7'*/ ) ) ) {
+								status = false;
+								throwError( "fault while parsing number;", cInt );
+								break;
+							}
 							if( exponent ) {
 								exponent_digit = true;
 							}
@@ -1043,8 +1462,16 @@ JSOX.begin = function( cb, reviver ) {
 						} else if( cInt == 110/*'n'*/ ) {
 							isBigInt = true;
 							break;
-						} else if( fromHex && ( ( ( cInt >= 95/*'a'*/ ) && ( cInt <= 102/*'f'*/ ) ) ||
-						           ( ( cInt >= 65/*'A'*/ ) && ( cInt <= 70/*'F'*/ ) ) ) ) {
+						} else if( fromHex && ( val.string[1] === 'x' || val.string[1] === 'X' )
+						           && ( ( ( cInt >= 97/*'a'*/ ) && ( cInt <= 102/*'f'*/ ) ) ||
+						                ( ( cInt >= 65/*'A'*/ ) && ( cInt <= 70/*'F'*/ ) ) ) ) {
+							// `fromHex` is set by 0x, 0b and 0o alike, so accepting a-f whenever
+							// it is set let a hex digit through after any radix: `0o1f` collected
+							// fine and only fell over at Number(), which yields NaN, so a typo
+							// became a value instead of an error. The digits have to match the
+							// radix that was actually written.
+							// The low bound was 95 ('_'), not 97 ('a'), which also admitted '_'
+							// and '`' -- '_' is handled as a separator above, '`' never valid.
 							val.string += str;
 						} else if( cInt == 120/*'x'*/ || cInt == 98/*'b'*/ || cInt == 111/*'o'*/
 								|| cInt == 88/*'X'*/ || cInt == 66/*'B'*/ || cInt == 79/*'O'*/ ) {
@@ -1068,10 +1495,24 @@ JSOX.begin = function( cb, reviver ) {
 								break;
 							}
 						} else {
-							if( cInt == 32/*' '*/ || cInt == 13 || cInt == 10 || cInt == 9 || cInt == 47/*'/'*/ || cInt ==  35/*'#'*/
+							// U+00A0 is not whitespace in JSOX -- it joins words into a single
+							// identifier -- but a number has no use for it: every character of a
+							// number is below U+0080, and `_` is the separator numbers do have.
+							// So it ends the number rather than faulting, which is what
+							// `[1234<NBSP>]` used to do.  It is consumed here instead of being
+							// pushed back like the terminators below, because handing it to the
+							// main loop would start an identifier and make that two values.
+							// `12<NBSP>34` is then two numbers, and fails as adjacent values
+							// exactly as `12 34` does.
+							if( cInt == 0xA0/*NBSP*/ ) {
+								break;
+							}
+							if( cInt == 32/*' '*/
+							 || cInt == 13 || cInt == 10 || cInt == 9 || cInt == 47/*'/'*/ || cInt ==  35/*'#'*/
 							 || cInt == 44/*','*/ || cInt == 125/*'}'*/ || cInt == 93/*']'*/
 							 || cInt == 123/*'{'*/ || cInt == 91/*'['*/ || cInt == 34/*'"'*/ || cInt == 39/*'''*/ || cInt == 96/*'`'*/
 							 || cInt == 58/*':'*/ ) {
+								pos.col -= n - _n;
 								n = _n; // put character back in queue to process.
 								break;
 							}
@@ -1126,7 +1567,9 @@ JSOX.begin = function( cb, reviver ) {
 								// if this tag type is also a prototype, use that prototype, else create a unique proto
 								// for this tagged class type.
 								classes.push( cls = { name : val.string
-								, protoCon: (protoDef && protoDef.protoDef && protoDef.protoDef.protoCon) || privateProto.constructor
+								// privateProto.constructor is Function; the prototype's
+								// constructor is privateProto itself (cf. localFromProtoTypes below)
+								, protoCon: (protoDef && protoDef.protoDef && protoDef.protoDef.protoCon) || privateProto.prototype.constructor
 								 , fields : [] } );
 								 nextMode = CONTEXT_CLASS_FIELD;
 							} else if( redefineClass ) {
@@ -1166,13 +1609,15 @@ JSOX.begin = function( cb, reviver ) {
 								//sconsole.log( "privateProto has no proto?", privateProto.prototype.constructor.name );
 								localFromProtoTypes.set( val.string,
 														{ protoCon:privateProto.prototype.constructor
-														, cb: null }
+														, cb: null, synthetic: true }
 													   );
 								tmpobj = new privateProto();
 							}
 							else {
 								nextMode = CONTEXT_CLASS_VALUE;
-								tmpobj = {};
+								// use the class's own prototype, as the CONTEXT_UNKNOWN
+								// path above does; a bare {} lands these on Object.prototype
+								tmpobj = new cls.protoCon();
 							}
 						}
 						//nextMode = CONTEXT_CLASS_VALUE;
@@ -1199,7 +1644,7 @@ JSOX.begin = function( cb, reviver ) {
 					//	console.log( "This is an invalid parsing state, typed array with sub-object elements" );
 				} else if( parse_context == CONTEXT_OBJECT_FIELD_VALUE || parse_context == CONTEXT_CLASS_VALUE ) {
 					if( !val.name && current_class ){
-						val.name = current_class.fields[current_class_field++];
+						val.name = nextClassField();
 						//_DEBUG_PARSING_DETAILS && console.log( "B Stepping current class field:", val, current_class_field, val.name );
 					}
 					//_DEBUG_PARSING_DETAILS && console.log( "Setting element:", val.name, tmpobj );
@@ -1239,7 +1684,22 @@ JSOX.begin = function( cb, reviver ) {
 				if( word > WORD_POS_RESET && word < WORD_POS_FIELD )
 					recoverIdent( 91 );
 
-				if( word == WORD_POS_END && val.string.length ) {
+				// at the top level a pending identifier is still WORD_POS_FIELD, but
+				// there is no field to name there -- `Tag[...]` can only be a tagged array
+				//
+				// The after-field states are whitespace between the tag and its `[`. Inside
+				// an object or an array that gap is unambiguous -- the enclosing bracket and
+				// the separators already say where a value ends -- so it is allowed, as it
+				// already was for `Tag {...}` via openObject(). Only WORD_POS_END was
+				// accepted here, so `[zz [1,2]]` failed outright and `{k:zz [1,2]}` left the
+				// tag behind and came out as ["1",2]. The root stays strict: whitespace
+				// there ends a whole message, so `zz [1,2]` is two of them.
+				if( ( word == WORD_POS_END
+				   || ( parse_context !== CONTEXT_UNKNOWN
+				      && ( word == WORD_POS_AFTER_FIELD
+				         || word == WORD_POS_AFTER_FIELD_VALUE ) )
+				   || ( parse_context == CONTEXT_UNKNOWN && word == WORD_POS_FIELD ) )
+				    && val.string.length ) {
 					//_DEBUG_PARSING && console.log( "recover arrayType:", arrayType, val.string );
 					let typeIndex = knownArrayTypeNames.findIndex( type=>(type === val.string) );
 					word = WORD_POS_RESET;
@@ -1255,11 +1715,15 @@ JSOX.begin = function( cb, reviver ) {
 						} else {
 							if( localFromProtoTypes.get( val.string ) ) {
 								val.className = val.string;
-							} 
+							}
 							else if( fromProtoTypes.get( val.string ) ) {
 								val.className = val.string;
-							} else
-								throwError( `Unknown type '${val.string}' specified for array`, cInt );
+							} else {
+								// No reviver for this tag. Degrade to a plain array and drop
+								// the tag, the same way an unregistered object tag degrades,
+								// so data still loads without its supporting code.
+								val.className = null;
+							}
 							//_DEBUG_PARSING_DETAILS && console.log( " !!!!!A Set Classname:", val.className );
 						}
 					}
@@ -1336,15 +1800,15 @@ JSOX.begin = function( cb, reviver ) {
 			}
 
 			function getProto() {
-				const result = {protoDef:null,cls:null};
-				if( ( result.protoDef = localFromProtoTypes.get( val.string ) ) ) {
+				const rv = {protoDef:null,cls:null};
+				if( ( rv.protoDef = localFromProtoTypes.get( val.string ) ) ) {
 					if( !val.className ){
 						val.className = val.string;
 						val.string = null;
 					}
 					// need to collect the object, 
 				}
-				else if( ( result.protoDef = fromProtoTypes.get( val.string ) ) ) {
+				else if( ( rv.protoDef = fromProtoTypes.get( val.string ) ) ) {
 					if( !val.className ){
 						val.className = val.string;
 						val.string = null;
@@ -1352,10 +1816,10 @@ JSOX.begin = function( cb, reviver ) {
 				} 
 				if( val.string )
 				{
-					result.cls = classes.find( cls=>cls.name === val.string );
-					if( !result.protoDef && !result.cls ) ;
+					rv.cls = classes.find( cls=>cls.name === val.string );
+					if( !rv.protoDef && !rv.cls ) ;
 				}
-				return (result.protoDef||result.cls)?result:null;
+				return (rv.protoDef||rv.cls)?rv:null;
 			}
 
 			if( !status )
@@ -1399,17 +1863,41 @@ JSOX.begin = function( cb, reviver ) {
 					str = buf.charAt(n);
 					cInt = buf.codePointAt(n++);
 					if( cInt >= 0x10000 ) { str += buf.charAt(n); n++; }
+					// A sign only reaches the next character; that character either starts
+					// the number it belongs to or ends its claim on one.  Captured and
+					// cleared here so exactly one character sees it.
+					const sawSignPending = signPending;
+					signPending = false;
+					// A sign binds to the literal it precedes, so the very next character
+					// has to begin one: a digit, a '.', or the 'I'/'N' of Infinity/NaN.
+					// Anything else leaves the sign with no number -- "+ 8" is a second
+					// value ("1 + 3" is an expression, not JSOX), and "+_0" quietly
+					// dropped the sign and produced the string "_0" ('_' is a digit
+					// separator, but it cannot start the number).
+					if( sawSignPending
+					 && !( ( cInt >= 48/*'0'*/ && cInt <= 57/*'9'*/ )
+					     || cInt == 46/*'.'*/ || cInt == 73/*'I'*/ || cInt == 78/*'N'*/ ) )
+						return throwError( "extra data after token; sign is not followed by a number;", cInt );
 					//_DEBUG_PARSING && console.log( "parsing at ", cInt, str );
 					//_DEBUG_LL && console.log( "processing: ", cInt, n, str, pos, comment, parse_context, word );
 					pos.col++;
 					if( comment ) {
+						// set when a '/' turned out not to open a comment after all
+						let loneSolidus = false;
 						if( comment == 1 ) {
 							if( cInt == 42/*'*'*/ ) comment = 3;
-							else if( cInt != 47/*'/'*/ ) return throwError( "fault while parsing;", cInt );
-							else comment = 2;
+							else if( cInt == 47/*'/'*/ ) comment = 2;
+							else {
+								// Only '//' and '/*' open a comment. A solitary '/' is an
+								// ordinary token character, so `www.example.com/file.name` is
+								// one unquoted string instead of a fault. This character is put
+								// back and the solidus is dispatched in its place below.
+								comment = 0;
+								loneSolidus = true;
+							}
 						}
 						else if( comment == 2 ) {
-							if( cInt == 10/*'\n'*/ || cInt == 13/*'\r'*/  ) comment = 0;
+							if( isLineTerminator( cInt ) ) comment = 0;
 						}
 						else if( comment == 3 ) {
 							if( cInt == 42/*'*'*/ ) comment = 4;
@@ -1418,22 +1906,54 @@ JSOX.begin = function( cb, reviver ) {
 							if( cInt == 47/*'/'*/ ) comment = 0;
 							else comment = 3;
 						}
-						continue;
+						if( !loneSolidus ) continue;
+						// Append the solidus itself, then fall through and dispatch the
+						// character that followed it normally.  It cannot be re-dispatched
+						// here: the '/' case below opens a comment, so feeding it back
+						// re-entered this branch and spun.  recoverIdent() is what carries
+						// the token-state handling every other text character gets --
+						// starting a string, continuing one, spelling a partial keyword
+						// back out -- and it appends `str`, so the solidus is handed to it
+						// that way.  The following character may be structural (`a/]`), so
+						// it is left to the switch rather than appended here.
+						{
+							const held = str;
+							str = "/";
+							recoverIdent( 47/*'/'*/ );
+							str = held;
+						}
 					}
 					switch( cInt ) {
+					case 35/*'#'*/:
+						comment = 2; // pretend this is the second slash.
+						break;
 					case 47/*'/'*/:
 						comment = 1;
 						break;
 					case 123/*'{'*/:
-						openObject();
-						break;
 					case 91/*'['*/:
-						openArray();
+						// `Tag{...}` / `Tag[...]` are legal -- an identifier or string ahead of
+						// the bracket is a class tag. A number or keyword is never a class
+						// name, so a container opening right after one is a run-on: `[8 {}]`
+						// parsed as [{}], `[8 []]` as [[]], `[true {}]` as [{}].
+						if( parse_context !== CONTEXT_UNKNOWN && !canTagOrBeTagged( val.value_type ) ) {
+							status = false;
+							throwError( "fault while parsing; two values with no separator between them;", cInt );
+						}
+						if( cInt === 123/*'{'*/ ) openObject();
+						else openArray();
 						break;
 
 					case 58/*':'*/:
 						//_DEBUG_PARSING && console.log( "colon received...")
 						if( parse_context == CONTEXT_CLASS_VALUE ) {
+							// A class-instance body is all-named or all-positional. Mixing has no reading:
+							// the loose values would have to go somewhere -- first? last? scattered into
+							// whatever slots are unclaimed? -- so it fails instead.
+							if( current_class_field > 0 ) {
+								status = false;
+								throwError( "class body mixes named and positional values; fault while parsing;", cInt );
+							}
 							word = WORD_POS_RESET;
 							val.name = val.string;
 							val.string = '';
@@ -1442,12 +1962,31 @@ JSOX.begin = function( cb, reviver ) {
 						} else if( parse_context == CONTEXT_OBJECT_FIELD
 							|| parse_context == CONTEXT_CLASS_FIELD  ) {
 							if( parse_context == CONTEXT_CLASS_FIELD ) {
+								// the same rule from the definition side: `au{name,age:2}` collected `name` as a
+								// field name and then met a value, which is the mixed body again. It used to take
+								// the recovery below, drop the fields collected so far, and leave the tag
+								// registered with no definition -- so a later `au{n,a} au{1,2}` in the same parser
+								// failed with "State error; comma in field name and/or lost the class".
+								if( current_class && current_class.fields.length ) {
+									status = false;
+									throwError( "class body mixes named and positional values; fault while parsing;", cInt );
+								}
 								if( !Object.keys( elements).length ) {
-									 console.log( "This is a full object, not a class def...", val.className );
-								const privateProto = ()=>{}; 
+									//_DEBUG_PARSING && console.log( "This is a full object, not a class def...", val.className );
+								// An unknown tag opens as a class definition and only the first `:`
+								// reveals it is really a tagged object -- this is that recovery, and
+								// it is ordinary supported input, so it does not announce itself.
+								//
+								// `()=>{}` was the bug: an arrow function has no `.prototype`, so
+								// `.prototype.constructor` threw "Cannot read properties of undefined"
+								// and `new privateProto()` could not have worked either. Only the
+								// whole-document form reached here (`Tag{a:1}` alone); nested and
+								// field-value positions take other paths, which is what hid it. The
+								// two sibling sites already use a plain function.
+								function privateProto(){}
 								localFromProtoTypes.set( context_stack.last.node.current_class.name,
 														{ protoCon:privateProto.prototype.constructor
-														, cb: null }
+														, cb: null, synthetic: true }
 													   );
 								elements = new privateProto();
 								parse_context = CONTEXT_OBJECT_FIELD_VALUE;
@@ -1455,7 +1994,7 @@ JSOX.begin = function( cb, reviver ) {
 								word = WORD_POS_RESET;
 								val.string = '';
 								val.value_type = VALUE_UNSET;
-								console.log( "don't do default;s do a revive..." );
+								//_DEBUG_PARSING && console.log( "don't do default;s do a revive..." );
 								}
 							} else {
 								if( word != WORD_POS_RESET
@@ -1516,6 +2055,13 @@ JSOX.begin = function( cb, reviver ) {
 								arrayType = old_context.arrayType;
 								val.value_type = old_context.valueType;
 								val.className = old_context.className;
+								// A class definition is not a value: `author{name,age}` on its own declares
+								// a shape and completes no message.  The restore above brings back the
+								// enclosing context's value type, which at the root is a leftover
+								// VALUE_OBJECT -- and that made _write report a completed value, so a
+								// definition-only buffer delivered a spurious `null` message.  sack delivers
+								// nothing there, which is right: the trailing separator is not a value yet.
+								val.value_type = VALUE_UNSET;
 								//_DEBUG_PARSING_DETAILS && console.log( " !!!!!C Pop Classname:", val.className );
 								rootObject = null;
 
@@ -1525,9 +2071,13 @@ JSOX.begin = function( cb, reviver ) {
 							}
 						} else if( ( parse_context == CONTEXT_OBJECT_FIELD ) || ( parse_context == CONTEXT_CLASS_VALUE ) ) {
 							if( val.value_type != VALUE_UNSET ) {
-								if( current_class ) {
+								// Only when the field did not name itself. A named body sets val.name at
+								// its colon, and this used to overwrite it, so the *last* field of
+								// `au{n,a} au{name:1,age:2}` came back as slot 0 ("n") rather than
+								// "age". The comma path beside it already guarded exactly this.
+								if( current_class && !val.name ) {
 									//_DEBUG_PARSING_DETAILS && console.log( "C Stepping current class field:", current_class_field, val.name, arrayType );
-									val.name = current_class.fields[current_class_field++];
+									val.name = nextClassField();
 								}
 								//_DEBUG_PARSING && console.log( "Closing object; set value name, and push...", current_class_field, val );
 								objectPush();
@@ -1568,7 +2118,11 @@ JSOX.begin = function( cb, reviver ) {
 							// first, add the last value
 							//_DEBUG_PARSING && console.log( "close object; push item '%s' %d", val.name, val.value_type );
 							if( val.value_type === VALUE_UNSET ) {
-								throwError( "Fault while parsing; unexpected", cInt );
+								if( word == WORD_POS_RESET )
+									throwError( "Fault while parsing; unexpected", cInt );
+								else {
+									recoverIdent(cInt);									
+								}
 							}
 							objectPush();
 							val.value_type = VALUE_OBJECT;
@@ -1613,6 +2167,11 @@ JSOX.begin = function( cb, reviver ) {
 								// a better sanity check would be val.name === elements.length;
 								//if( val.name ) if( val.name !== elements.length ) console.log( "Ya this should blow up" );
 								arrayPush();
+							} else {
+								if( word !== WORD_POS_RESET ) {
+									recoverIdent(cInt);
+									arrayPush();
+								}
 							}
 							val.contains = elements;
 							{
@@ -1661,7 +2220,7 @@ JSOX.begin = function( cb, reviver ) {
 						} else if( parse_context == CONTEXT_OBJECT_FIELD ) {
 							if( current_class ) {
 								//_DEBUG_PARSING_DETAILS && console.log( "D Stepping current class field:", current_class_field, val.name );
-								val.name = current_class.fields[current_class_field++];
+								val.name = nextClassField();
 								//_DEBUG_PARSING && console.log( "should have a completed value at a comma.:", current_class_field, val );
 								if( val.value_type != VALUE_UNSET ) {
 									//_DEBUG_PARSING  && console.log( "pushing object field:", val );
@@ -1679,8 +2238,8 @@ JSOX.begin = function( cb, reviver ) {
 								if( arrayType != -3 && !val.name ) {
 									// this should have still had a name....
 									//_DEBUG_PARSING_DETAILS && console.log( "E Stepping current class field:", current_class_field, val, arrayType );
-									val.name = current_class.fields[current_class_field++];
-									//else val.name = current_class.fields[current_class_field++];
+									val.name = nextClassField();
+									//else val.name = nextClassField();
 								}
 								//_DEBUG_PARSING && console.log( "should have a completed value at a comma.:", current_class_field, val );
 								if( val.value_type != VALUE_UNSET ) {
@@ -1723,6 +2282,25 @@ JSOX.begin = function( cb, reviver ) {
 						break;
 
 					default:
+						// The held value is already finished -- `word` is back to reset (a number
+						// or container just closed) or stepped to an after-field state (whitespace
+						// ended a keyword) -- so any non-whitespace character here starts a second
+						// value. That is only legal for a class tag, which a keyword, number or
+						// closed container can neither be nor carry: `[true false]` used to come
+						// out as the *string* "false", `[8 true]` as [true], `[{} true]` as
+						// [true], each silently dropping the first value. `word == WORD_POS_END`
+						// is deliberately not included -- there the token is still being
+						// collected, which is how `[truefalse]` recovers as one identifier. The
+						// root is exempt: whitespace separates whole messages there, so
+						// `true false` is legitimately two of them.
+						if( parse_context !== CONTEXT_UNKNOWN
+						   && ( word === WORD_POS_RESET || word === WORD_POS_AFTER_FIELD
+						      || word === WORD_POS_AFTER_FIELD_VALUE )
+						   && !canTagOrBeTagged( val.value_type )
+						   && !isWhitespace( cInt ) ) {
+							status = false;
+							throwError( "fault while parsing; two values with no separator between them;", cInt );
+						}
 						switch( cInt ) {
 						default:
 						if( ( parse_context == CONTEXT_UNKNOWN )
@@ -1796,6 +2374,17 @@ JSOX.begin = function( cb, reviver ) {
 							default:
 								//console.log( "TICK" );
 								if( word == WORD_POS_RESET && ( ( cInt >= 48/*'0'*/ && cInt <= 57/*'9'*/ ) || ( cInt == 43/*'+'*/ ) || ( cInt == 46/*'.'*/ ) || ( cInt == 45/*'-'*/ ) ) ) {
+									// Two values with nothing between them. The only legal
+									// adjacency is a class tag (`Tag{...}`, `Tag[...]`), and a
+									// number can neither name a class nor carry one -- so a
+									// number starting while a value is already held is a run-on.
+									// It used to overwrite: `[1,2 3]` parsed as [1,3], `[8 8]`
+									// as [8]. The root is exempt; whitespace separates whole
+									// messages there and `8 8` is legitimately two of them.
+									if( parse_context !== CONTEXT_UNKNOWN && val.value_type !== VALUE_UNSET ) {
+										status = false;
+										throwError( "fault while parsing; two values with no separator between them;", cInt );
+									}
 									fromHex = false;
 									exponent = false;
 									date_format = false;
@@ -1827,11 +2416,17 @@ JSOX.begin = function( cb, reviver ) {
 										recoverIdent( cInt );
 								} else {
 									if( word === WORD_POS_END || word === WORD_POS_FIELD ) {
-										// final word of the line... 
+										// final word of the line...
 										// whispace changes the 'word' state to not 'end'
 										// until the next character, which may restore it to
 										// 'end' and this will resume collecting the same string.
-										val.string += str;
+										// A completed keyword has no text yet -- it lives in
+										// value_type -- so appending here dropped it and kept
+										// the keyword's value: `nullx` at the root parsed as
+										// null, losing the `x` as well.  recoverIdent() spells
+										// the keyword back out and appends this character.
+										if( isKeywordValue( val.value_type ) ) recoverIdent( cInt );
+										else val.string += str;
 										break;
 									}
 									if( parse_context == CONTEXT_OBJECT_FIELD ) {
@@ -1850,6 +2445,13 @@ JSOX.begin = function( cb, reviver ) {
 							
 						}else {
 							if( word == WORD_POS_RESET && ( ( cInt >= 48/*'0'*/ && cInt <= 57/*'9'*/ ) || ( cInt == 43/*'+'*/ ) || ( cInt == 46/*'.'*/ ) || ( cInt == 45/*'-'*/ ) ) ) {
+								// same run-on check as the object-field path above; a number
+								// cannot be a class tag, so a pending value here is two values
+								// with nothing between them
+								if( parse_context !== CONTEXT_UNKNOWN && val.value_type !== VALUE_UNSET ) {
+									status = false;
+									throwError( "fault while parsing; two values with no separator between them;", cInt );
+								}
 								fromHex = false;
 								exponent = false;
 								date_format = false;
@@ -1881,15 +2483,30 @@ JSOX.begin = function( cb, reviver ) {
 											if( val.value_type == VALUE_OBJECT || val.value_type == VALUE_ARRAY ){
 												throwError( "String unexpected", cInt );
 											}
+											// recoverIdent() consumes cInt as well as spelling
+											// the keyword back out; falling through to the
+											// append below added it a second time, so
+											// `{a:nullx}` came out as "nullxx".
 											recoverIdent(cInt);
+											break;
 										}
-										if( word == WORD_POS_AFTER_FIELD ){
-											const  protoDef = getProto();
-											if( protoDef){
-												val.string = str;
+										if( word == WORD_POS_AFTER_FIELD || word == WORD_POS_AFTER_FIELD_VALUE ){
+											// `tag payload` in a field value. This used to demand a *registered* tag and
+											// throw "String unexpected" otherwise, even though the array form beside it
+											// accepted the same shape -- and the step to WORD_POS_END below was written
+											// `==`, a comparison, so the state never actually moved either.
+											// Whitespace in a field value steps to AFTER_FIELD_VALUE, not AFTER_FIELD, which is
+											// why only the array form was reachable before.
+											if( val.className ) {
+												status = false;
+												throwError( "too many strings in a row; fault while parsing;", cInt );
 											}
-											else 
-												throwError( "String unexpected", cInt );
+											getProto();                       // promotes val.string to className if registered
+											if( !val.className )              // unregistered: it is still the tag
+												val.className = val.string;
+											val.string = str;
+											word = WORD_POS_END;
+											break;
 										} else {
 											if( word == WORD_POS_END ) {
 												val.string += str;
@@ -1899,18 +2516,48 @@ JSOX.begin = function( cb, reviver ) {
 									}
 									else if( parse_context == CONTEXT_IN_ARRAY ) {
 										if( word == WORD_POS_AFTER_FIELD ){
+											// At most two strings may sit adjacent: a class tag and its payload. A third
+											// has nothing it could be -- `[a b c]` merged into ["bc"] and `["a" "b" "c"]`
+											// silently kept only the last.
+											if( val.className ) {
+												status = false;
+												throwError( "too many strings in a row; fault while parsing;", cInt );
+											}
 											if( !val.className ){
 												//	getProto()
 												val.className = val.string;
 												val.string = '';
+												// the payload is a single token; the rest of its characters belong on the
+												// append path below, and only a genuine third token comes back here
+												word = WORD_POS_END;
 											}
 											val.string += str;
 											break;
 										} else {
-											if( word == WORD_POS_END )
-												val.string += str;
+											if( word == WORD_POS_END ) {
+												// same as the root/field path above: a keyword
+												// is text again as soon as something continues
+												// it, so `[nullx]` is the identifier "nullx".
+												// A bare append kept value_type saying null and
+												// the `x` went nowhere.
+												if( isKeywordValue( val.value_type ) ) recoverIdent( cInt );
+												else val.string += str;
+											}
 										}
 
+									}
+									else if( parse_context == CONTEXT_CLASS_VALUE ) {
+										// Nothing handled this context at all, so every character arriving
+										// here while a string was already being collected was silently
+										// discarded.  Only the letters that happen to have their own `case`
+										// in this switch survived, because those route through recoverIdent,
+										// which appends: against a defined class `author{xyz}` came out as
+										// "xy" (there is no case for 'z'), `author{abcdef}` as "adef"
+										// ('b' and 'c' dropped), and `author{name}` as "nae".
+										if( word == WORD_POS_END ) {
+											if( isKeywordValue( val.value_type ) ) recoverIdent( cInt );
+											else val.string += str;
+										}
 									}
 								}
 								
@@ -1923,6 +2570,20 @@ JSOX.begin = function( cb, reviver ) {
 						case 34://'"':
 						case 39://'\'':
 						{
+							// `Tag"..."` is legal, but only an identifier or string can be the
+							// tag; a keyword, number or closed container beside a string is a
+							// run-on -- `[true"x"]` used to yield ["x"], dropping the true.
+							if( parse_context !== CONTEXT_UNKNOWN && !canTagOrBeTagged( val.value_type ) ) {
+								status = false;
+								throwError( "fault while parsing; two values with no separator between them;", cInt );
+							}
+							// At most two strings may sit adjacent: a class tag and its payload. A third
+							// has nothing it could be -- `[a b c]` merged into ["bc"] and `["a" "b" "c"]`
+							// silently kept only the last.
+							if( val.className ) {
+								status = false;
+								throwError( "too many strings in a row; fault while parsing;", cInt );
+							}
 							if( val.string ) val.className = val.string; val.string = '';
 							let string_status = gatherString( cInt );
 							//_DEBUG_PARSING && console.log( "string gather for object field value :", val.string, string_status, completed, input.n, buf.length );
@@ -2057,11 +2718,12 @@ JSOX.begin = function( cb, reviver ) {
 							else { recoverIdent(cInt); }// fault
 							break;
 						case 45://'-':
-							if( word == WORD_POS_RESET ) negative = !negative;
+							if( word == WORD_POS_RESET ) { negative = !negative; signPending = true; }
 							else { recoverIdent(cInt); }// fault
 							break;
 						case 43://'+':
 							if( word !== WORD_POS_RESET ) { recoverIdent(cInt); }
+							else signPending = true;
 							break;
 						}
 						break; // default of high level switch
@@ -2078,6 +2740,9 @@ JSOX.begin = function( cb, reviver ) {
 
 				if( n == buf.length ) {
 					dropBuffer( input );
+					if( val.value_type == VALUE_UNSET && ( complete_at_end && word != WORD_POS_RESET ) ) {
+						recoverIdent( 32 ); // whitespace isn't appended...
+					}
 					if( gatheringString || gatheringNumber || parse_context == CONTEXT_OBJECT_FIELD ) {
 						retval = 0;
 					}
@@ -2104,6 +2769,13 @@ JSOX.begin = function( cb, reviver ) {
 			if( completed && val.value_type != VALUE_UNSET ) {
 				word = WORD_POS_RESET;
 				result = convertValue();
+				if( deferredRefs ) {
+					// the value is complete now, so paths resolve by plain traversal
+					const refs = deferredRefs, fixups = deferredFixups;
+					deferredRefs = null;
+					deferredFixups = null;
+					result = resolveDeferredRefs( result, refs, fixups );
+				}
 				//_DEBUG_PARSING && console.log( "Result(3):", result );
 				negative = false;
 				val.string = '';
@@ -2120,9 +2792,12 @@ JSOX.begin = function( cb, reviver ) {
 const _parser = [Object.freeze( JSOX.begin() )];
 let _parse_level = 0;
 /**
+ * parse a string resulting with one value from it.
+ *
+ * @template T
  * @param {string} msg 
- * @param {(this: unknown, key: string, value: unknown) => any} [reviver] 
- * @returns {unknown}
+ * @param {(this: any, key: string, value: any) => any} [reviver] 
+ * @returns {T}
  */
 JSOX.parse = function( msg, reviver ) {
 	let parse_level = _parse_level++;
@@ -2134,12 +2809,13 @@ JSOX.parse = function( msg, reviver ) {
 	parser.reset();
 	const writeResult = parser._write( msg, true );
 	if( writeResult > 0 ) {
-		let result = parser.value();
-		if( ( "undefined" === typeof result ) && writeResult > 1 ){
+		// removes 'result' from the parser
+		let value = parser.value();
+		if( ( "undefined" === typeof value ) && writeResult > 1 ){
 			throw new Error( "Pending value could not complete");
 		}
 
-		result = typeof reviver === 'function' ? (function walk(holder, key) {
+		value = typeof reviver === 'function' ? (function walk(holder, key) {
 			let k, v, value = holder[key];
 			if (value && typeof value === 'object') {
 				for (k in value) {
@@ -2154,9 +2830,9 @@ JSOX.parse = function( msg, reviver ) {
 				}
 			}
 			return reviver.call(holder, key, value);
-		}({'': result}, '')) : result;
+		}({'': value}, '')) : value;
 		_parse_level--;
-		return result;
+		return value;
 	}
 	parser.finalError();
 	return undefined;
@@ -2202,16 +2878,27 @@ JSOX.defineClass = function( name, obj ) {
 };
 
 /**
- * define a class to be used for serialization
+ * deprecated; define a class to be used for serialization
+ *
  * @param {string} named
  * @param {class} ptype
  * @param {(any)=>any} f
  */
-JSOX.toJSOX =
 JSOX.registerToJSOX = function( name, ptype, f ) {
+	throw new Error( "registerToJSOX deprecated; please use toJSOX:" + prototypeName + prototype.toString() );
+};
+
+/**
+ * define a class with special serialization rules.
+ *
+ * @param {string} named
+ * @param {class} ptype
+ * @param {(any)=>any} f
+ */
+JSOX.toJSOX = function( name, ptype, f ) {
 	//console.log( "SET OBJECT TYPE:", ptype, ptype.prototype, Object.prototype, ptype.constructor );
 	if( !ptype.prototype || ptype.prototype !== Object.prototype ) {
-		if( toProtoTypes.get(ptype.prototype) ) throw new Error( "Existing toJSOX has been registered for prototype" );
+		if( toProtoTypes.get(ptype.prototype) ) throw new Error( "Existing toJSOX has been registered for prototype " + name + " " + ptype?.name );
 		//_DEBUG_PARSING && console.log( "PUSH PROTOTYPE" );
 		toProtoTypes.set( ptype.prototype, { external:true, name:name||f.constructor.name, cb:f } );
 	} else {
@@ -2221,6 +2908,7 @@ JSOX.registerToJSOX = function( name, ptype, f ) {
 		toObjectTypes.set( key, { external:true, name:name, cb:f } );
 	}
 };
+
 /**
  * define a class to be used for deserialization
  * @param {string} prototypeName 
@@ -2237,9 +2925,24 @@ JSOX.fromJSOX = function( prototypeName, o, f ) {
 	fromProtoTypes.set( prototypeName, {protoCon: o.prototype.constructor, cb:f } );
 
 };
+
+
+/**
+ * deprecated; use fromJSOX instead
+ */
 JSOX.registerFromJSOX = function( prototypeName, o /*, f*/ ) {
 	throw new Error( "deprecated; please adjust code to use fromJSOX:" + prototypeName + o.toString() );
 };
+
+/**
+ * Define serialization and deserialization methods for a class.
+ * This is the same as registering separately with toJSOX and fromJSOX methods.
+ * 
+ * @param {string} name - Name used to prefix objects of this type encoded in JSOX
+ * @param {class} prototype - prototype to match when serializing, and to create instaces of when deserializing.
+ * @param {(stringifier:JSOXStringifier)=>{string}} to - `this` is the value to convert; function to call to encode JSOX from an object
+ * @param {(field:string,val:any)=>{any}} from - handle storing revived value in class
+ */
 JSOX.addType = function( prototypeName, prototype, to, from ) {
 	JSOX.toJSOX( prototypeName, prototype, to );
 	JSOX.fromJSOX( prototypeName, prototype, from );
@@ -2251,13 +2954,17 @@ JSOX.registerToFrom = function( prototypeName, prototype/*, to, from*/ ) {
 
 /**
  * Create a stringifier to convert objects to JSOX text.  Allows defining custom serialization for objects.
- * @returns {Stringifier}
+ * @returns {JSOXStringifier}
  */
 JSOX.stringifier = function() {
 	let classes = [];
 	let useQuote = '"';
 
 	let fieldMap = new WeakMap();
+	let sortFields = true; // see the `sort` accessor below
+	// nesting level of stringify(); a custom toJSOX handler calling
+	// stringifier.stringify() re-enters, and must not reset the shared state below
+	let depth = 0;
 	const path = [];
 	let encoding = [];
 	const localToProtoTypes = new WeakMap();
@@ -2275,7 +2982,7 @@ JSOX.stringifier = function() {
 		if( s.includes( "\u{FEFF}" ) ) return (useQuote + JSOX.escape(s) +useQuote);
 		return ( ( s in keywords /* [ "true","false","null","NaN","Infinity","undefined"].find( keyword=>keyword===s )*/
 			|| /[0-9\-]/.test(s[0])
-			|| /[\n\r\t \[\]{}()<>\~!+*/.:,\-"'`]/.test( s ) )?(useQuote + JSOX.escape(s) +useQuote):s )
+			|| /[\n\r\t #\[\]{}()<>\~!+*/.:,\-"'`]/.test( s ) )?(useQuote + JSOX.escape(s) +useQuote):s )
 	}
 
 
@@ -2364,7 +3071,7 @@ JSOX.stringifier = function() {
 		toProtoTypes.set( Uint8Array.prototype, { external:true, name:"u8"
 		    , cb:function() { return "["+getIdentifier(base64ArrayBuffer$1(this.buffer))+"]" }
 		} );
-		toProtoTypes.set( Uint8ClampedArray.prototype, { external:true, name:"uc8"
+		toProtoTypes.set( Uint8ClampedArray.prototype, { external:true, name:"cu8"
 		    , cb:function() { return "["+getIdentifier(base64ArrayBuffer$1(this.buffer))+"]" }
 		} );
 		toProtoTypes.set( Int8Array.prototype, { external:true, name:"s8"
@@ -2469,7 +3176,17 @@ JSOX.stringifier = function() {
 			return o;
 		},
 		stringify(o,r,s) { return stringify(o,r,s) },
-		setQuote(q) { useQuote = q; },
+		// Emit an object's fields in insertion order instead of sorted. The standard
+		// does not require canonical ordering -- only this implementation sorts.
+		// Class matching still normalizes key order regardless; see defineClass().
+		get sort() { return sortFields; },
+		set sort(v) { sortFields = !!v; },
+		get quote() { return useQuote; },
+		set quote(q) { useQuote = q; },
+		setQuote(q) {
+			console.log( "JSOX: setQuote() is deprecated, use `stringifier.quote = ...` instead." );
+			useQuote = q;
+		},
 		registerToJSOX(n,p,f) { return this.toJSOX( n,p,f ) },
 		toJSOX( name, ptype, f ) {
 			if( ptype.prototype && ptype.prototype !== Object.prototype ) {
@@ -2556,6 +3273,30 @@ JSOX.stringifier = function() {
 	function stringify( object, replacer, space ) {
 		if( object === undefined ) return "undefined";
 		if( object === null ) return;
+
+		// stringify( value, { replacer, pretty, sort, quote } ) -- an options object in
+		// the replacer slot. A replacer is only ever a function or an array, so there is
+		// nothing to disambiguate. Saves the `stringify( o, null, '\t' )` dance.
+		let restoreSort;
+		let restoreQuote;
+		if( replacer && "object" === typeof replacer && !Array.isArray( replacer ) ) {
+			const opts = replacer;
+			replacer = opts.replacer;
+			if( space === undefined )
+				space = ( opts.pretty !== undefined ) ? opts.pretty : opts.space;
+			if( opts.sort !== undefined ) {
+				restoreSort = sortFields;
+				sortFields = !!opts.sort;
+			}
+			// the quote to prefer where one is needed; `'` or a backtick emit valid JSOX
+			// that is no longer valid JSON. Only picks the delimiter -- escape() still
+			// escapes all three quotes, since it cannot know which one wraps its result.
+			if( opts.quote !== undefined ) {
+				restoreQuote = useQuote;
+				useQuote = opts.quote;
+			}
+		}
+
 		let gap;
 		let indent;
 		let rep;
@@ -2590,12 +3331,25 @@ JSOX.stringifier = function() {
 			throw new Error("JSOX.stringify");
 		}
 
-		path.length = 0;
-		fieldMap = new WeakMap();
+		// Only the outermost call owns the traversal state. A nested stringify --
+		// what a custom toJSOX does when it returns stringifier.stringify(mirror) --
+		// has to inherit the current path and fieldMap. Resetting them roots the
+		// mirror's references at the mirror instead of at the document, and leaves
+		// the outer walk to resume with every recorded path forgotten.
+		if( !depth ) {
+			path.length = 0;
+			fieldMap = new WeakMap();
+		}
 
-		const finalResult = str( "", {"":object} );
-		commonClasses.length = 0;
-		return finalResult;
+		depth++;
+		try {
+			return str( "", {"":object} );
+		} finally {
+			depth--;
+			if( !depth ) commonClasses.length = 0;
+			if( restoreSort !== undefined ) sortFields = restoreSort;
+			if( restoreQuote !== undefined ) useQuote = restoreQuote;
+		}
 
 		// from https://github.com/douglascrockford/JSON-js/blob/master/json2.js#L181
 		function str(key, holder) {
@@ -2798,7 +3552,7 @@ JSOX.stringifier = function() {
 
 			case "object":
 				//_DEBUG_STRINGIFY && console.log( "ENTERINT OBJECT EMISSION WITH:", v );
-				if( v ) return "ref"+v;
+				if( v ) return v;
 
 				// Due to a specification blunder in ECMAScript, typeof null is "object",
 				// so watch out for that case.
@@ -2847,9 +3601,13 @@ JSOX.stringifier = function() {
 								continue;
 							}
 						if (Object.prototype.hasOwnProperty.call(value, k)) {
+							// A class-matched object emits its values positionally against
+							// the class's normalized field list, so its keys must stay
+							// sorted even when the caller asked for insertion order.
+							if( !sortFields && !partialClass ) { keys.push(k); continue; }
 							let n;
-							for( n = 0; n < keys.length; n++ ) 
-								if( keys[n] > k ) {	
+							for( n = 0; n < keys.length; n++ )
+								if( keys[n] > k ) {
 									keys.splice(n,0,k );
 									break;
 								}
@@ -3005,8 +3763,8 @@ JSOX.stringifier = function() {
 		for( n = 0; n < l; n++ ) {
 			let index0 = decodings$1[buf[n*4]];
 			let index1 = (n*4+1)<buf.length?decodings$1[buf[n*4+1]]:-1;
-			let index2 = (index1>=0) && (n*4+2)<buf.length?decodings$1[buf[n*4+2]]:-1;
-			let index3 = (index2>=0) && (n*4+3)<buf.length?decodings$1[buf[n*4+3]]:-1;
+			let index2 = (index1>=0) && (n*4+2)<buf.length?decodings$1[buf[n*4+2]]:-1 ;
+			let index3 = (index2>=0) && (n*4+3)<buf.length?decodings$1[buf[n*4+3]]:-1 ;
 			if( index1 >= 0 )
 				out[n*3+0] = (( index0 ) << 2 | ( index1 ) >> 4);
 			if( index2 >= 0 )
@@ -3019,11 +3777,15 @@ JSOX.stringifier = function() {
 	}
 	
 /**
- * @param {unknown} object 
- * @param {(this: unknown, key: string, value: unknown)} [replacer] 
- * @param {string | number} [space] 
+ * @param {unknown} object
+ * @param {((this: unknown, key: string, value: unknown)=>any)|string[]|{replacer?:(this: unknown, key: string, value: unknown)=>any,pretty?:string|number,space?:string|number,sort?:boolean,quote?:string}} [replacer]
+ *        a replacer function, a field-name array, or an options object; the options
+ *        object may carry `pretty`/`space` (indent), `sort` (false emits fields in
+ *        insertion order) and `quote` (the quote to prefer, default `"`), each
+ *        applying only to this call.
+ * @param {string | number} [space]
  * @returns {string}
- */	
+ */
 JSOX.stringify = function( object, replacer, space ) {
 	let stringifier = JSOX.stringifier();
 	return stringifier.stringify( object, replacer, space );
@@ -3033,29 +3795,32 @@ JSOX.stringify = function( object, replacer, space ) {
 ].map( row=>{ return { firstChar : row[0], lastChar: row[1], bits : row[2] }; } );
 
 // usage
-//  var RNG = require( "salty_random_generator")( callback }
-//    constructor callback is used as a source of salt to the generator
-//    the callback is passed an array to which strings are expected to be added
-//     ( [] )=>{ [].push( more_salt ); }
+//	var RNG = require( "@d3x0r/srg2")( callback }
+//	import {SaltyRNG} from "@d3x0r/srg2"
+//	import {SaltyRNG} from "/node_modules/@d3x0r/srg2/salty_random_generator.mjs"
 //
-//    - methods on RNG
-//         reset()
-//                clear current random state, and restart
+//		constructor callback is used as a source of salt to the generator
+//		the callback is passed an array to which strings are expected to be added
+//		( [] )=>{ [].push( more_salt ); }
 //
-//         getBits( /* 0-31 */ )
-//                return a Number that is that many bits from the random stream
+//		- methods on RNG
+//			reset()
+//						clear current random state, and restart
 //
-//         getBuffer( /* 0-n */ )
-//                returns a ArrayBuffer that is that many bits of randomness...
+//			getBits( /* 0-31 */ )
+//						return a Number that is that many bits from the random stream
 //
-//         save()
-//                return an object representing the current RNG state
+//			getBuffer( /* 0-n */ )
+//						returns a ArrayBuffer that is that many bits of randomness...
 //
-//         restore( o )
-//                use object to restore RNG state.
+//			save()
+//						return an object representing the current RNG state
 //
-//          feed( buf )
-//                feed a raw uint8array.
+//			restore( o )
+//						use object to restore RNG state.
+//
+//				feed( buf )
+//						feed a raw uint8array.
 //
 
 
@@ -3063,22 +3828,22 @@ JSOX.stringify = function( object, replacer, space ) {
 
 	// My JS Encoding $_ and = at the end.  allows most to be identifiers too.
 	// 'standard' encoding + /
-	// variants            - /
-	//                     + ,
-	//                     . _
-	// variants            - _
+	// variants				- /
+	//							+ ,
+	//							. _
+	// variants				- _
 
 
 const encodings = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789$_';
 const decodings = { '~':0
-		,'=':0
-		,'$':62
-		,'_':63
-		,'+':62
-		,'-':62
-		,'.':62
-		,'/':63
-		,',':63
+                  , '=':0
+                  , '$':62
+                  , '_':63
+                  , '+':62
+                  , '-':62
+                  , '.':62
+                  , '/':63
+                  , ',':63
 };
 const u8xor_code_encodings2 = new Uint8Array( 64* 128 );
 
@@ -3091,10 +3856,12 @@ for( var x = 0; x < 256; x++ ) {
 //const u8xor_code_encodings2 = new Uint8Array( 64* 128 );
 
 for( let a = 0; a < 64; a++  ) {
-   for( let b = 0; b < encodings.length; b++  ) {
-     u8xor_code_encodings2[(a<<7)+encodings.codePointAt(b)] = a^b;
-   }
+	for( let b = 0; b < encodings.length; b++	) {
+	u8xor_code_encodings2[(a<<7)+encodings.codePointAt(b)] = a^b;
+	}
 }
+
+const zeroBuf = new Uint8Array([3, 0, 0, 0, 0, 0, 0, 0]);
 
 Object.freeze( decodings );
 //Object.freeze( u8xor_code_encodings2 );
@@ -3118,16 +3885,16 @@ function SaltyRNG(f, opt) {
 	}
 
 	function compute(buf) {
-		k12buf2.update(buf);		
+		k12buf2.update(buf);
 		k12buf2.final();
 		return k12buf2.squeeze( K12_SQUEEZE_LENGTH>>3 );
 	}
 	var RNG = {
 		getSalt: f,
 		feed(buf) {
-			//if( typeof buf === "string" )
-			//	buf = toUTF8Array( buf );
-			k12buf2.update(buf);
+				//if( typeof buf === "string" )
+				//	buf = toUTF8Array( buf );
+				k12buf2.update(buf);
 		},
 		saltbuf: [],
 		entropy: null,
@@ -3136,167 +3903,166 @@ function SaltyRNG(f, opt) {
 		total_bits : 0,
 		initialEntropy : null,//"test",
 		save() {
-			return {
-				saltbuf: this.saltbuf.slice(0),
-				entropy: this.entropy?this.entropy.slice(0):null,
-				available: this.available,
-				used: this.used,
-				state : k12buf2.clone()
-			}
+				return {
+					saltbuf: this.saltbuf.slice(0),
+					entropy: this.entropy?this.entropy.slice(0):null,
+					available: this.available,
+					used: this.used,
+					state : k12buf2.clone()
+				}
 		},
 		restore(oldState) {
-			this.saltbuf = oldState.saltbuf.slice(0);
-			this.entropy = oldState.entropy?oldState.entropy.slice(0):null;
-			this.available = oldState.available;
-			this.used = oldState.used;
-			//throw new Error( "RESTORE STATE IS BROKEN." );
-			k12buf2 && k12buf2.copy( oldState.state );
+				this.saltbuf = oldState.saltbuf.slice(0);
+				this.entropy = oldState.entropy?oldState.entropy.slice(0):null;
+				this.available = oldState.available;
+				this.used = oldState.used;
+				//throw new Error( "RESTORE STATE IS BROKEN." );
+				k12buf2 && k12buf2.copy( oldState.state );
 		},
 		reset() {
-			this.entropy = 
-				this.initialEntropy
-					?compute(this.initialEntropy)
-					:null;
-			this.available = 0;
-			this.used = 0;
-			this.total_bits = 0;
-			k12buf2.init();
+				this.entropy =
+					this.initialEntropy
+						?compute(this.initialEntropy)
+						:null;
+				this.available = 0;
+				this.used = 0;
+				this.total_bits = 0;
+				k12buf2.init();
 		},
 		getByte() {
-			if( this.used & 0x7 ) {
-				const buf = this.getBuffer_(8).u8;
-				const val = buf[0];
-				readBufs[8].push( buf );
-				return val;
-		
-			} else {
-				if(this.available === this.used)
-					needBits();
-				this.total_bits += 8;
-				var result = this.entropy[(this.used) >> 3];
-				this.used += 8;
-				return result;
-			}
+				if( this.used & 0x7 ) {
+					const buf = this.getBuffer_(8).u8;
+					const val = buf[0];
+					readBufs[8].push( buf );
+					return val;
+
+				} else {
+					if(this.available === this.used)
+						needBits();
+					this.total_bits += 8;
+					var result = this.entropy[(this.used) >> 3];
+					this.used += 8;
+					return result;
+				}
 		},
 		getBits(count, signed) {
-			if( !count ) { count = 32; signed = true; } 
-			if (count > 32)
-				throw "Use getBuffer for more than 32 bits.";
-			var tmp = this.getBuffer_(count);
-			if( !tmp.u32 ) tmp.u32 = new Uint32Array(tmp.ab);
-			var val = tmp.u32[0];
-			if( signed ) {
-				if(  val & ( 1 << (count-1) ) ) { // sign extend
-					var negone = ~0;
-					negone <<= (count-1);
-					val |= negone;
+				if( !count ) { count = 32; signed = true; }
+				if (count > 32)
+					throw "Use getBuffer for more than 32 bits.";
+				var tmp = this.getBuffer_(count);
+				if( !tmp.u32 ) tmp.u32 = new Uint32Array(tmp.ab);
+				var val = tmp.u32[0];
+				if( signed ) {
+					if(	val & ( 1 << (count-1) ) ) { // sign extend
+						var negone = ~0;
+						negone <<= (count-1);
+						val |= negone;
+					}
 				}
-			}
-			readBufs[count].push( tmp );
-			return val;
+				readBufs[count].push( tmp );
+				return val;
 		},
 		getBuffer(bits) {
-			return this.getBuffer_(bits).u8;
+				return this.getBuffer_(bits).u8;
 		},
 		getBuffer_(bits) {
-			let resultIndex = 0;
-			let resultBits = 0;
-			if( readBufs.length <= bits ) { for( let zz = readBufs.length; zz <= bits; zz++ ) readBufs.push([]); }
-			let resultBuffer = readBufs[bits].length?readBufs[bits].pop():{ab:new ArrayBuffer(4 * ((bits + 31) >> 5)),u8:null,u32:null};
-			let result = resultBuffer.u8?resultBuffer.u8:(resultBuffer.u8 = new Uint8Array(resultBuffer.ab) );
-			//result.ab = resultBuffer.ab;
-			for( let zz = 0; zz < result.length; zz++ ) result[zz] = 0;
-			this.total_bits += bits;
-			{
-				let tmp;
-				let partial_tmp;
-				let partial_bits = 0;
-				let get_bits;
+				let resultIndex = 0;
+				let resultBits = 0;
+				if( readBufs.length <= bits ) { for( let zz = readBufs.length; zz <= bits; zz++ ) readBufs.push([]); }
+				let resultBuffer = readBufs[bits].length?readBufs[bits].pop():{ab:new ArrayBuffer(4 * ((bits + 31) >> 5)),u8:null,u32:null};
+				let result = resultBuffer.u8?resultBuffer.u8:(resultBuffer.u8 = new Uint8Array(resultBuffer.ab) );
+				//result.ab = resultBuffer.ab;
+				for( let zz = 0; zz < result.length; zz++ ) result[zz] = 0;
+				this.total_bits += bits;
+				{
+					let tmp;
+					let partial_tmp;
+					let partial_bits = 0;
+					let get_bits;
 
-				do {
-					if (bits > 8)
-						get_bits = 8;
-					else
-						get_bits = bits;
-					// if there were 1-7 bits of data in partial, then can only get 8-partial max.
-					if( (8-partial_bits) < get_bits )
-						get_bits = (8-partial_bits);
-					// if get_bits == 8
-					//    but bits_used is 1-7, then it would have to pull 2 bytes to get the 8 required
-					//    so truncate get_bits to 1-7 bits
-					let chunk = ( 8 - ( this.used & 7) );
-					if( chunk < get_bits )
-						get_bits = chunk;
-					// if resultBits is 1-7 offset, then would have to store up to 2 bytes of value
-					//    so have to truncate to just the up to 1 bytes that will fit.
-					chunk = ( 8 - ( resultBits & 7) );
-					if( chunk < get_bits )
-						get_bits = chunk;
+					do {
+						if (bits > 8)
+								get_bits = 8;
+						else
+								get_bits = bits;
+						// if there were 1-7 bits of data in partial, then can only get 8-partial max.
+						if( (8-partial_bits) < get_bits )
+								get_bits = (8-partial_bits);
+						// if get_bits == 8
+						//	but bits_used is 1-7, then it would have to pull 2 bytes to get the 8 required
+						//	so truncate get_bits to 1-7 bits
+						let chunk = ( 8 - ( this.used & 7) );
+						if( chunk < get_bits )
+								get_bits = chunk;
+						// if resultBits is 1-7 offset, then would have to store up to 2 bytes of value
+						//	so have to truncate to just the up to 1 bytes that will fit.
+						chunk = ( 8 - ( resultBits & 7) );
+						if( chunk < get_bits )
+								get_bits = chunk;
 
-					//console.log( "Get bits:", get_bits, " after", this.used, "into", resultBits );
-					// only greater... if equal just grab the bits.
-					if (get_bits > (this.available - this.used)) {
-						if (this.available - this.used) {
-							partial_bits = this.available - this.used;
-							// partial can never be greater than 8; request is never greater than 8
-							//if (partial_bits > 8)
-							//	partial_bits = 8;
-							partial_tmp = MY_GET_MASK(this.entropy, this.used, partial_bits);
+						//console.log( "Get bits:", get_bits, " after", this.used, "into", resultBits );
+						// only greater... if equal just grab the bits.
+						if (get_bits > (this.available - this.used)) {
+								if (this.available - this.used) {
+									partial_bits = this.available - this.used;
+									// partial can never be greater than 8; request is never greater than 8
+									//if (partial_bits > 8)
+									//  partial_bits = 8;
+									partial_tmp = MY_GET_MASK(this.entropy, this.used, partial_bits);
+								}
+								needBits();
+								bits -= partial_bits;
 						}
-						needBits();
-						bits -= partial_bits;
-					}
-					else {
-						tmp = MY_GET_MASK(this.entropy, this.used, get_bits);
-						this.used += get_bits;
-						if (partial_bits) {
-							tmp = partial_tmp | (tmp << partial_bits);
-							partial_bits = 0;
+						else {
+								tmp = MY_GET_MASK(this.entropy, this.used, get_bits);
+								this.used += get_bits;
+								if (partial_bits) {
+									tmp = partial_tmp | (tmp << partial_bits);
+									partial_bits = 0;
+								}
+
+								result[resultIndex] |= tmp << (resultBits&7);
+								resultBits += get_bits;
+								// because of input limits, total result bits can only be 8 or less.
+								if( resultBits == 8 ) {
+									resultIndex++;
+									resultBits = 0;
+								}
+								bits -= get_bits;
 						}
-						
-						result[resultIndex] |= tmp << (resultBits&7);
-						resultBits += get_bits;
-						// because of input limits, total result bits can only be 8 or less.
-						if( resultBits == 8 ) {
-							resultIndex++;
-							resultBits = 0;
-						}
-						bits -= get_bits;
-					}
-				} while (bits);
-				//console.log( "output is ", result[0].toString(16), result[1].toString(16), result[2].toString(16), result[3].toString(16) )
-				return resultBuffer;
-			}
+					} while (bits);
+					//console.log( "output is ", result[0].toString(16), result[1].toString(16), result[2].toString(16), result[3].toString(16) )
+					return resultBuffer;
+				}
 		}
 	};
 	function needBits() {
 		RNG.saltbuf.length = 0;
-			if (typeof (RNG.getSalt) === 'function') {
-				RNG.getSalt(RNG.saltbuf);
-                        	if( RNG.entropy ) {
-					k12buf2.init();
-					k12buf2.update( RNG.entropy.slice( 0, 200 ) );
-                                }
-				if( RNG.saltbuf.length ) {
+				if (typeof (RNG.getSalt) === 'function') {
+					RNG.getSalt(RNG.saltbuf);
+				if( RNG.entropy ) {
+						k12buf2.init(); // reset() ?
+						k12buf2.update( RNG.entropy.slice( 0, 200 ) );
+				}
 					k12buf2.update( RNG.saltbuf );
 				}
-			}
 
 		if( k12buf2.squeezing() ) {
-			RNG.entropy = k12buf2.squeeze(K12_SQUEEZE_LENGTH>>3); // customization is a final pad string.
+				RNG.entropy = k12buf2.squeeze(K12_SQUEEZE_LENGTH>>3); // customization is a final pad string.
+				if( !RNG.entropy ) console.log( "can't squeeze now?" );
 		}else console.log( "Not squeezing so all is bad?" );
 		RNG.available = RNG.entropy.length * 8;
 		RNG.used = 0;
-	}	
+	}
 	RNG.reset();
 	return RNG;
 }
 
 
-//import {  keccakprg } from './standalone/sha3-addons.js';
+//import {	keccakprg } from './standalone/sha3-addons.js';
 
 /*! noble-hashes - MIT License (c) 2022 Paul Miller (paulmillr.com) */
-/*! Salty Random Generator - Extracted KeccakPRG and support functions from at least 1.0 tag 
+/*! Salty Random Generator - Extracted KeccakPRG and support functions from at least 1.0 tag
   - d3x0r
 */
 
@@ -3304,31 +4070,25 @@ const isLE = new Uint8Array(new Uint32Array([0x11223344]).buffer)[0] === 0x44;
 // There is almost no big endian hardware, but js typed arrays uses platform specific endianess.
 // So, just to be sure not to corrupt anything.
 if (!isLE)
-    throw new Error('Non little-endian hardware is not supported');
+	throw new Error('Non little-endian hardware is not supported');
 /**
  * @example bytesToHex(Uint8Array.from([0xde, 0xad, 0xbe, 0xef]))
  */
 function utf8ToBytes(str) {
-    if (typeof str !== 'string') {
-        throw new TypeError(`utf8ToBytes expected string, got ${typeof str}`);
-    }
-    return new TextEncoder().encode(str);
+	if (typeof str !== 'string') {
+		throw new TypeError(`utf8ToBytes expected string, got ${typeof str}`);
+	}
+	return new TextEncoder().encode(str);
 }
 
 function toBytes(data) {
-    if (typeof data === 'string')
-        data = utf8ToBytes(data);
-    if (!(data instanceof Uint8Array))
-        throw new TypeError(`Expected input type is Uint8Array (got ${typeof data})`);
-    return data;
+	if (typeof data === 'string')
+		data = utf8ToBytes(data);
+	if (!(data instanceof Uint8Array))
+		throw new TypeError(`Expected input type is Uint8Array (got ${typeof data})`);
+	return data;
 }
 const u32 = (arr) => new Uint32Array(arr.buffer, arr.byteOffset, Math.floor(arr.byteLength / 4));
-//import { toBytes, wrapConstructorWithOpts, assertNumber, u32, } from './utils.js';
-
-
-class Hash {
-    // Safe version that clones internal state
-}
 
 
 
@@ -3345,23 +4105,23 @@ const security = 128;
 const capacity = (2*security);
 
 for (let round = 0, R = _1n, x = 1, y = 0; round < 24; round++) {
-    // Pi
-    [x, y] = [y, (2 * x + 3 * y) % 5];
-    SHA3_PI.push(2 * (5 * y + x));
-    // Rotational
-    SHA3_ROTL.push((((round + 1) * (round + 2)) / 2) % 64);
-    // Iota
-    let t = _0n;
-    for (let j = 0; j < 7; j++) {
-        R = ((R << _1n) ^ ((R >> _7n) * _0x71n)) % _256n;
-        if (R & _2n)
-            t ^= _1n << ((_1n << BigInt(j)) - _1n);
-    }
-    _SHA3_IOTA.push(t);
+	// Pi
+	[x, y] = [y, (2 * x + 3 * y) % 5];
+	SHA3_PI.push(2 * (5 * y + x));
+	// Rotational
+	SHA3_ROTL.push((((round + 1) * (round + 2)) / 2) % 64);
+	// Iota
+	let t = _0n;
+	for (let j = 0; j < 7; j++) {
+		R = ((R << _1n) ^ ((R >> _7n) * _0x71n)) % _256n;
+		if (R & _2n)
+				t ^= _1n << ((_1n << BigInt(j)) - _1n);
+	}
+	_SHA3_IOTA.push(t);
 }
 
 const SHA3_IOTA_H = new Uint32Array(_SHA3_IOTA.length);
-const SHA3_IOTA_L = new Uint32Array(_SHA3_IOTA.length); 
+const SHA3_IOTA_L = new Uint32Array(_SHA3_IOTA.length);
 for (let i = 0; i < _SHA3_IOTA.length; i++) {
 		SHA3_IOTA_H[i] = Number((_SHA3_IOTA[i]) & (2n ** 32n - 1n));
 		SHA3_IOTA_L[i] = Number(((_SHA3_IOTA[i]) >> 32n) & (2n ** 32n - 1n));
@@ -3369,210 +4129,209 @@ for (let i = 0; i < _SHA3_IOTA.length; i++) {
 
 
 function rightEncodeK12(n) {
-    const res = [];
-    for (; n > 0; n >>= 8)
-        res.unshift(n & 0xff);
-    res.push(res.length);
-    return new Uint8Array(res);
+	const res = [];
+	for (; n > 0; n >>= 8)
+		res.unshift(n & 0xff);
+	res.push(res.length);
+	return new Uint8Array(res);
 }
 
-class Keccak extends Hash {
-    // NOTE: we accept arguments in bytes instead of bits here.
-    constructor(blockLen, suffix, outputLen, enableXOF = false, rounds = 12) {
-        super();
-        this.blockLen = blockLen;
-        this.suffix = suffix;
-        this.outputLen = outputLen;
-        this.enableXOF = enableXOF;
-        this.rounds = rounds;
-        this.pos = 0;
-        this.posOut = 0;
-        this.finished = false;
-        this.destroyed = false;
-        // 1600 = 5x5 matrix of 64bit.  1600 bits === 200 bytes
-        if (0 >= this.blockLen || this.blockLen >= 200)
-            throw new Error('Sha3 supports only keccak-f1600 function');
-        this.state = new Uint8Array(200);
-        this.state32 = u32(this.state);
-    }
-    keccak() {
-        //keccakP(this.state32, this.rounds); 
-        const s = this.state32;
-        const rounds = this.rounds;
-        const B = new Uint32Array(5 * 2);
-        // NOTE: all indices are x2 since we store state as u32 instead of u64 (bigints to slow in js)
-        for (let round = 24 - rounds; round < 24; round++) {
-            // Theta θ
-            for (let x = 0; x < 10; x++)
-                B[x] = s[x] ^ s[x + 10] ^ s[x + 20] ^ s[x + 30] ^ s[x + 40];
-            for (let x = 0; x < 10; x += 2) {
-                const idx1 = (x + 8) % 10;
-                const idx0 = (x + 2) % 10;
-                const B0 = B[idx0];
-                const B1 = B[idx0 + 1];  
-                const Th = ((B0 << 1) | (B1 >>> (31)))^ B[idx1];     //  u64.rotlSH(B0, B1, 1)^ B[idx1];    // rotlH(B0, B1, 1) ^ B[idx1];
-                const Tl = ((B1 << 1) | (B0 >>> (31)))^ B[idx1 + 1]; // u64.rotlSL(B0, B1, 1)^ B[idx1 + 1];// rotlL(B0, B1, 1) ^ B[idx1 + 1];
-                for (let y = 0; y < 50; y += 10) {
-                    s[x + y] ^= Th;
-                    s[x + y + 1] ^= Tl;
-                }
-            }
-            // Rho (ρ) and Pi (π)
-            let curH = s[2];
-            let curL = s[3];
-            for (let t = 0; t < 24; t++) {
-                const shift = SHA3_ROTL[t];
-                const Th = shift > 32 ? ((curL << (shift - 32)) | (curH >>> (64 - shift))) : ((curH << shift) | (curL >>> (32 - shift))); //   rotlH(curH, curL, shift);
-                const Tl = shift > 32 ? ((curH << (shift - 32)) | (curL >>> (64 - shift))) : ((curL << shift) | (curH >>> (32 - shift))); //   u64.rotlBL(curH, curL, shift) : u64.rotlSL(curH, curL, shift)  ;//rotlL(curH, curL, shift);
-                const PI = SHA3_PI[t];
-                curH = s[PI];
-                curL = s[PI + 1];
-                s[PI] = Th;
-                s[PI + 1] = Tl;
-            }
-            // Chi (χ)
-            for (let y = 0; y < 50; y += 10) {
-                for (let x = 0; x < 10; x++)
-                    B[x] = s[y + x];
-                for (let x = 0; x < 10; x++)
-                    s[y + x] ^= ~B[(x + 2) % 10] & B[(x + 4) % 10];
-            }
-            // Iota (ι)
-            s[0] ^= SHA3_IOTA_H[round];
-            s[1] ^= SHA3_IOTA_L[round];
-        }
-        //B.fill(0);
+class Keccak {
+	// NOTE: we accept arguments in bytes instead of bits here.
+	constructor(blockLen, suffix, outputLen, enableXOF = false, rounds = 12) {
+		this.blockLen = blockLen;
+		this.suffix = suffix;
+		this.outputLen = outputLen;
+		this.enableXOF = enableXOF;
+		this.rounds = rounds;
+		this.pos = 0;
+		this.posOut = 0;
+		this.finished = false;
+		this.destroyed = false;
+		// 1600 = 5x5 matrix of 64bit.	1600 bits === 200 bytes
+		if (0 >= this.blockLen || this.blockLen >= 200)
+				throw new Error('Sha3 supports only keccak-f1600 function');
+		this.state = new Uint8Array(200);
+		this.state32 = u32(this.state);
+	}
+	keccak() {
+		//keccakP(this.state32, this.rounds);
+		const s = this.state32;
+		const rounds = this.rounds;
+		const B = new Uint32Array(5 * 2);
+		// NOTE: all indices are x2 since we store state as u32 instead of u64 (bigints to slow in js)
+		for (let round = 24 - rounds; round < 24; round++) {
+				// Theta θ
+				for (let x = 0; x < 10; x++)
+					B[x] = s[x] ^ s[x + 10] ^ s[x + 20] ^ s[x + 30] ^ s[x + 40];
+				for (let x = 0; x < 10; x += 2) {
+					const idx1 = (x + 8) % 10;
+					const idx0 = (x + 2) % 10;
+					const B0 = B[idx0];
+					const B1 = B[idx0 + 1];
+					const Th = ((B0 << 1) | (B1 >>> (31)))^ B[idx1];		//	u64.rotlSH(B0, B1, 1)^ B[idx1];		// rotlH(B0, B1, 1) ^ B[idx1];
+					const Tl = ((B1 << 1) | (B0 >>> (31)))^ B[idx1 + 1]; // u64.rotlSL(B0, B1, 1)^ B[idx1 + 1];// rotlL(B0, B1, 1) ^ B[idx1 + 1];
+					for (let y = 0; y < 50; y += 10) {
+						s[x + y] ^= Th;
+						s[x + y + 1] ^= Tl;
+					}
+				}
+				// Rho (ρ) and Pi (π)
+				let curH = s[2];
+				let curL = s[3];
+				for (let t = 0; t < 24; t++) {
+					const shift = SHA3_ROTL[t];
+					const Th = shift > 32 ? ((curL << (shift - 32)) | (curH >>> (64 - shift))) : ((curH << shift) | (curL >>> (32 - shift))); //	rotlH(curH, curL, shift);
+					const Tl = shift > 32 ? ((curH << (shift - 32)) | (curL >>> (64 - shift))) : ((curL << shift) | (curH >>> (32 - shift))); //	u64.rotlBL(curH, curL, shift) : u64.rotlSL(curH, curL, shift)  ;//rotlL(curH, curL, shift);
+					const PI = SHA3_PI[t];
+					curH = s[PI];
+					curL = s[PI + 1];
+					s[PI] = Th;
+					s[PI + 1] = Tl;
+				}
+				// Chi (χ)
+				for (let y = 0; y < 50; y += 10) {
+					for (let x = 0; x < 10; x++)
+						B[x] = s[y + x];
+					for (let x = 0; x < 10; x++)
+						s[y + x] ^= ~B[(x + 2) % 10] & B[(x + 4) % 10];
+				}
+				// Iota (ι)
+				s[0] ^= SHA3_IOTA_H[round];
+				s[1] ^= SHA3_IOTA_L[round];
+		}
+		//B.fill(0);
 
 
-        this.posOut = 0;
-        this.pos = 0;
-    }
-    update(data) {
-        const { blockLen, state } = this;
-        data = toBytes(data);
-        const len = data.length;
-        for (let pos = 0; pos < len;) {
-            const take = Math.min(blockLen - this.pos, len - pos);
-            for (let i = 0; i < take; i++)
-                state[this.pos++] ^= data[pos++];
-            if (this.pos === blockLen) {
-                this.keccak();
+		this.posOut = 0;
+		this.pos = 0;
+	}
+	update(data) {
+		const { blockLen, state } = this;
+		if( "undefined" === typeof data ){
+			this.keccak();
+			return;
+		}
+		data = toBytes(data);
+		const len = data.length;
+		for (let pos = 0; pos < len;) {
+				const take = Math.min(blockLen - this.pos, len - pos);
+				for (let i = 0; i < take; i++)
+					state[this.pos++] ^= data[pos++];
+				if (this.pos === blockLen) {
+					this.keccak();
 				}
-        }
-        return this;
-    }
-    finish() {
-        if (this.finished) {
-				console.log( "is already finished??" );
-            return;
-			}
-        this.finished = true;
-        const { state, suffix, pos, blockLen } = this;
-        // Do the padding
-        state[pos] ^= suffix;
-        if ((suffix & 0x80) !== 0 && pos === blockLen - 1)
-            this.keccak();
-        state[blockLen - 1] ^= 0x80;
-        this.keccak();
-    }
-    writeInto(out) {
-        this.finish();
-        const bufferOut = this.state;
-        const { blockLen } = this;
-        for (let pos = 0, len = out.length; pos < len;) {
-            if (this.posOut >= blockLen) {
-                this.keccak();
+		}
+		return this;
+	}
+	finish() {
+		if (this.finished) {
+					console.log( "is already finished??" );
+				return;
 				}
-            const take = Math.min(blockLen - this.posOut, len - pos);
-            out.set(bufferOut.subarray(this.posOut, this.posOut + take), pos);
-            this.posOut += take;
-            pos += take;
-        }
-        return out;
-    }
-    xofInto(out) {
-        // Sha3/Keccak usage with XOF is probably mistake, only SHAKE instances can do XOF
-        if (!this.enableXOF)
-            throw new Error('XOF is not possible for this instance');
-        return this.writeInto(out);
-    }
-    xof(bytes) {
-        return this.xofInto(new Uint8Array(bytes));
-    }
-    digestInto(out) {
-        if (this.finished)
-            throw new Error('digest() was already called');
-        this.writeInto(out);
-        this.destroy();
-        return out;
-    }
-    digest() {
-        return this.digestInto(new Uint8Array(this.outputLen));
-    }
-    destroy() {
-        this.destroyed = true;
-        this.state.fill(0);
-    }
+		this.finished = true;
+		const { state, suffix, pos, blockLen } = this;
+		// Do the padding
+		state[pos] ^= suffix;
+		if ((suffix & 0x80) !== 0 && pos === blockLen - 1)
+				this.keccak();
+		state[blockLen - 1] ^= 0x80;
+		this.keccak();
+	}
+	writeInto(out) {
+		this.finish();
+		const bufferOut = this.state;
+		const { blockLen } = this;
+		for (let pos = 0, len = out.length; pos < len;) {
+			if (this.posOut >= blockLen) {
+				this.keccak();
+				}
+			const take = Math.min(blockLen - this.posOut, len - pos);
+			out.set(bufferOut.subarray(this.posOut, this.posOut + take), pos);
+			this.posOut += take;
+			pos += take;
+		}
+		return out;
+	}
+	xofInto(out) {
+		// Sha3/Keccak usage with XOF is probably mistake, only SHAKE instances can do XOF
+		if (!this.enableXOF)
+				throw new Error('XOF is not possible for this instance');
+		return this.writeInto(out);
+	}
+	xof(bytes) {
+		return this.xofInto(new Uint8Array(bytes));
+	}
+	digestInto(out) {
+		if (this.finished)
+				throw new Error('digest() was already called');
+		this.writeInto(out);
+		this.destroy();
+		return out;
+	}
+	digest() {
+		return this.digestInto(new Uint8Array(this.outputLen));
+	}
+	destroy() {
+		this.destroyed = true;
+		this.state.fill(0);
+	}
 }
 
-const toBytesOptional = (buf) => (buf !== undefined ? (toBytes)(buf) : new Uint8Array([]));
+const toBytesOptional = (buf) => (buf !== undefined ? toBytes(buf) : new Uint8Array([]));
 
 class KangarooTwelve extends Keccak {
-    constructor(blockLen, leafLen, outputLen, rounds, opts) {
-        super(blockLen, 0x07, outputLen, true, rounds);
-        this.leafLen = leafLen;
-        this.chunkLen = 8192;
-        this.chunkPos = 0; // Position of current block in chunk
-        this.chunksDone = 0; // How many chunks we already have
-        const { personalization } = opts;
-        this.personalization = toBytesOptional(personalization);
-    }
-    update(data) {
-        data = (toBytes)(data);
-        const { chunkLen, blockLen, leafLen, rounds } = this;
-        for (let pos = 0, len = data.length; pos < len;) {
-            if (this.chunkPos == chunkLen) {
-                if (this.leafHash)
-                    super.update(this.leafHash.digest());
-                else {
-                    this.suffix = 0x06; // Its safe to change suffix here since its used only in digest()
-                    super.update(new Uint8Array([3, 0, 0, 0, 0, 0, 0, 0]));
-                }
-                this.leafHash = new Keccak(blockLen, 0x0b, leafLen, false, rounds);
-                this.chunksDone++;
-                this.chunkPos = 0;
-            }
-            const take = Math.min(chunkLen - this.chunkPos, len - pos);
-            const chunk = data.subarray(pos, pos + take);
-            if (this.leafHash)
-                this.leafHash.update(chunk);
-            else
-                super.update(chunk);
-            this.chunkPos += take;
-            pos += take;
-        }
-        return this;
-    }
-    finish() {
-        if (this.finished)
-            return;
-        const { personalization } = this;
-        this.update(personalization).update(rightEncodeK12(personalization.length));
-        // Leaf hash
-        if (this.leafHash) {
-            super.update(this.leafHash.digest());
-            super.update(rightEncodeK12(this.chunksDone));
-            super.update(new Uint8Array([0xff, 0xff]));
-        }
-        super.finish.call(this);
-    }
-    destroy() {
-        super.destroy.call(this);
-        if (this.leafHash)
-            this.leafHash.destroy();
-        // We cannot zero personalization buffer since it is user provided and we don't want to mutate user input
-        this.personalization = EMPTY;
-    }
+	constructor(blockLen, leafLen, outputLen, rounds, opts) {
+		super(blockLen, 0x07, outputLen, true, rounds);
+		this.leafLen = leafLen;
+		this.chunkLen = 8192;
+		this.chunkPos = 0; // Position of current block in chunk
+		this.chunksDone = 0; // How many chunks we already have
+		const { personalization } = opts;
+		this.personalization = toBytesOptional(personalization);
+	}
+	update(data) {
+		if( data === undefined ) return this;
+		data = toBytes(data);
+		const { chunkLen, blockLen, leafLen, rounds } = this;
+		for (let pos = 0, len = data.length; pos < len;) {
+			if (this.chunkPos == chunkLen) {
+					// Its safe to change suffix here since its used only in digest()
+				let data = this.leafHash?this.leafHash.digest():((this.suffix = 0x06),zeroBuf);
+				super.update( data );
+				this.leafHash = new Keccak(blockLen, 0x0b, leafLen, false, rounds);
+				this.chunksDone++;
+				this.chunkPos = 0;
+			}
+			const take = Math.min(chunkLen - this.chunkPos, len - pos);
+			const chunk = data.subarray(pos, pos + take);
+			if( this.leafHash ) this.leafHash.update(chunk);
+			else super.update(chunk);
+			this.chunkPos += take;
+			pos += take;
+		}
+		return this;
+	}
+	finish() {
+		if (this.finished)
+				return;
+		const { personalization } = this;
+		this.update(personalization).update(rightEncodeK12(personalization.length));
+		// Leaf hash
+		if (this.leafHash) {
+			super.update(this.leafHash.digest());
+			super.update(rightEncodeK12(this.chunksDone));
+			super.update(new Uint8Array([0xff, 0xff]));
+		}
+		super.finish.call(this);
+	}
+	destroy() {
+		super.destroy.call(this);
+		if (this.leafHash)
+			this.leafHash.destroy();
+		// We cannot zero personalization buffer since it is user provided and we don't want to mutate user input
+		this.personalization = EMPTY;
+	}
 }
 
 
@@ -3588,11 +4347,11 @@ function KangarooTwelveJS() {
 		realBuf : null,
 	};
 	let phase = 1;
-	data.k = new KangarooTwelve((1600-capacity) / 8, 0, 0, 12, {});
+	data.k = new KangarooTwelve((1600-capacity) / 8, 32, 0, 12, {});
 	var K12 = {
 		init() {
 			//data.k.forget()
-			data.k = new KangarooTwelve((1600-capacity) / 8, 0, 0, 12, {});			
+			data.k = new KangarooTwelve((1600-capacity) / 8, 32, 0, 12, {});
 		},
 		drop() {
 			data.keybuf = null;
@@ -3613,15 +4372,15 @@ function KangarooTwelveJS() {
 					//console.log( "yay?", byteLength, buf );
 				} else {
 					buf = buf.join();
-					//console.log( "Buf join?", buf );
 				}
-			} 
-			data.k.update( buf );
+				data.k.update( buf );
+			} else
+				data.k.update();
 		},
 		final() {
-			//data.k.final();
+				//data.k.final();
 		},
-		squeeze(n) {			
+		squeeze(n) {
 			return data.k.xof(n);//data.k.fetch( n );
 		},
 		release(buf) {
@@ -3632,19 +4391,19 @@ function KangarooTwelveJS() {
 		},
 		squeezing() {
 			if( phase === 2 ) return true;
-			return false;				
+			return false;
 		},
 		clone() {
-                    console.log( "clone not implemented?" );
+			console.log( "clone not implemented?" );
 		},
 		copy(from) {
-                    console.log( "copy not implemented?" );
+			console.log( "copy not implemented?" );
 		},
 		phase() {
-			return phase;
+				return phase;
 		},
 	};
-	
+
 	//data.k = k12._NewKangarooTwelve();
 	//data.outbuf = k12._malloc( 64 );
 	//console.log( "malloc:", data.outbuf );
@@ -3664,59 +4423,59 @@ const seeds = [];
 function shuffleSeeder(salt){
   var val;
   if( seeds.length ) {
-    //console.log( "using seed... ", seeds.length )
-    salt.push( seeds.shift() );
+	//console.log( "using seed... ", seeds.length )
+	salt.push( seeds.shift() );
   } else {
-    salt.push(  ( val = new Date().getTime(), val =( val % 100000 ) * ( val % 100000 ) )  );
-    // save seeds to rebuild stream later is possible...
-    //if( outSeeds )
-    //  outSeeds.write( String(val) + "\n");
+	salt.push(	( val = new Date().getTime(), val =( val % 100000 ) * ( val % 100000 ) )	);
+	// save seeds to rebuild stream later is possible...
+	//if( outSeeds )
+	//  outSeeds.write( String(val) + "\n");
   }
 }
 
 function Holder() {
   return {
-    number : 0
-    , r : 0
-    , less : null
-    , more : null
+	number : 0
+	, r : 0
+	, less : null
+	, more : null
   };
 }
 var holders = [];
 
-function sort(  tree,  number,  r )
+function sort(	tree,  number,  r )
 {
-    //console.log( "Assign ", r, " to ", number)
-   if( !tree )
-   {
-      tree = holders.pop();
-      if( !tree ) tree = Holder();
-      tree.number = number;
-      tree.r = r;
-      tree.pLess = tree.pMore = null;
-   }
-   else
-   {
-      if( r > tree.r )
-         tree.pMore = sort( tree.pMore, number, r );
-      else
-         tree.pLess = sort( tree.pLess, number, r );
-   }
-   return tree;
+	//console.log( "Assign ", r, " to ", number)
+	if( !tree )
+	{
+		tree = holders.pop();
+		if( !tree ) tree = Holder();
+		tree.number = number;
+		tree.r = r;
+		tree.pLess = tree.pMore = null;
+	}
+	else
+	{
+		if( r > tree.r )
+			tree.pMore = sort( tree.pMore, number, r );
+		else
+			tree.pLess = sort( tree.pLess, number, r );
+	}
+	return tree;
 }
-function  FoldTree( tree, numbers, count )
+function	FoldTree( tree, numbers, count )
 {
-   if( !(count-numbers.length) ) return numbers;
-   if( tree.pLess )
-      FoldTree( tree.pLess, numbers, count );
-   numbers.push(tree.number);
-   holders.push(tree);
-   if( tree.pMore )
-      FoldTree( tree.pMore, numbers, count ); 
-   return numbers
+	if( !(count-numbers.length) ) return numbers;
+	if( tree.pLess )
+		FoldTree( tree.pLess, numbers, count );
+	numbers.push(tree.number);
+	holders.push(tree);
+	if( tree.pMore )
+		FoldTree( tree.pMore, numbers, count );
+	return numbers
 }
 
-function  Shuffle( numbers, count, RNG )
+function	Shuffle( numbers, count, RNG )
 {
 	const bits = (Math.ceil(Math.log2( numbers.length ))+2 )|0;
 	var tree;
@@ -3726,7 +4485,7 @@ function  Shuffle( numbers, count, RNG )
 		tree = sort( tree, n, RNG.getBits(bits) );//RNG.getBits( 13 ) );
 
 	var x = FoldTree( tree, [], count||numbers.length );
-	
+
 	return x;
 }
 
@@ -3735,11 +4494,11 @@ function Shuffler( opts ) {
 	if( opts && opts.salt ) {
 		RNG = SaltyRNG( opts.salt);
 	}
-	else 
+	else
 		RNG = SaltyRNG( shuffleSeeder);
 	return {
 		shuffle(numbers,count) {
-			 return Shuffle(numbers,count, RNG);
+				return Shuffle(numbers,count, RNG);
 		}
 	};
 }
@@ -3748,7 +4507,7 @@ SaltyRNG.Shuffler = Shuffler;
 
 //----------------------------------------------------------------------------
 
-const RNG= SaltyRNG( 
+const RNG= SaltyRNG(
 	(saltbuf)=>saltbuf.push( new Date().toISOString() ));
 const RNG2 = SaltyRNG( getSalt2);
 RNG2.initialEntropy = null;
@@ -3756,10 +4515,10 @@ RNG2.initialEntropy = null;
 
 let salt = null;
 function getSalt2 (saltbuf) {
-    if( salt ) {
-        saltbuf.push( salt );
-        salt = null;
-    }
+	if( salt !== undefined && salt !== null ) {
+		saltbuf.push( salt );
+		salt = null;
+	}
 }
 
 SaltyRNG.id = function( s ) {
@@ -3771,12 +4530,12 @@ SaltyRNG.id = function( s ) {
 		// this is an ipv6 + UUID
 		return base64ArrayBuffer( RNG2.getBuffer(8*(16+16)) );
 	}
-   	return base64ArrayBuffer( RNG.getBuffer(8*(16+16)) );
+	return base64ArrayBuffer( RNG.getBuffer(8*(16+16)) );
 };
 
 SaltyRNG.Id = function(s) {
-    // this is an ipv6 + UUID
-    let ID;
+	// this is an ipv6 + UUID
+	let ID;
 	if( s !== undefined ) {
 		salt = s;
 		RNG2.reset();
@@ -3784,24 +4543,24 @@ SaltyRNG.Id = function(s) {
 		ID = RNG2.getBuffer(8*(12));
 	}
 	else {
-    		ID = RNG.getBuffer(8*(12));
-                // 1 second marker
-	    const now = ( Date.now() / 1000 ) | 0;
-	    ID[0] = ( now & 0xFF0000 ) >> 16;
-	    ID[1] = ( now & 0x00FF00 ) >> 8;
-	    ID[2] = ( now & 0x0000FF );
+				ID = RNG.getBuffer(8*(12));
+					// 1 second marker
+		const now = ( Date.now() / 1000 ) | 0;
+		ID[0] = ( now & 0xFF0000 ) >> 16;
+		ID[1] = ( now & 0x00FF00 ) >> 8;
+		ID[2] = ( now & 0x0000FF );
 	}
-    return base64ArrayBuffer( ID );
+	return base64ArrayBuffer( ID );
 };
 
 SaltyRNG.u16_id = function() {
-    // this is an ipv6 + UUID
-    var out = [];
-    for( var c = 0; c < 25; c++ ) {
-    	var ch = RNG.getBits( 10 ); if( ch < 32 ) ch |= 64;
-    	out[c] = String.fromCodePoint( ch );
-    }
-    return out.join('');
+	// this is an ipv6 + UUID
+	var out = [];
+	for( var c = 0; c < 25; c++ ) {
+		var ch = RNG.getBits( 10 ); if( ch < 32 ) ch |= 64;
+		out[c] = String.fromCodePoint( ch );
+	}
+	return out.join('');
 };
 
 function signCheck( buf ) {
@@ -3815,38 +4574,38 @@ function signCheck( buf ) {
 		var longest1 = 0;
 		var ones = 0;
 		for( n = 0; n < 32; n++ ) {
-			for( b = 0; b < 8; b++ ) {
-				if( buf[n] & (1 << b) ) {
-					ones++;
-					if( is1 ) {
-						long1++;
+				for( b = 0; b < 8; b++ ) {
+					if( buf[n] & (1 << b) ) {
+						ones++;
+						if( is1 ) {
+								long1++;
+						}
+						else {
+								if( long0 > longest0 ) longest0 = long0;
+								is1 = 1;
+								is0 = 0;
+								long1 = 1;
+						}
 					}
 					else {
-						if( long0 > longest0 ) longest0 = long0;
-						is1 = 1;
-						is0 = 0;
-						long1 = 1;
+						if( is0 ) {
+								long0++;
+						}
+						else {
+								if( long1 > longest1 ) longest1 = long1;
+								is0 = 1;
+								is1 = 0;
+								long0 = 1;
+						}
 					}
 				}
-				else {
-					if( is0 ) {
-						long0++;
-					}
-					else {
-						if( long1 > longest1 ) longest1 = long1;
-						is0 = 1;
-						is1 = 0;
-						long0 = 1;
-					}
-				}
-			}
 		}
 // 167-128 = 39 = 40+ dif == 30 bits in a row approx
 //const overbal = (167-128)
 		const overbal = (167-128);
-                    //console.log( "result:", overbal, longest0, longest1, ones );
+						//console.log( "result:", overbal, longest0, longest1, ones );
 		if( longest0 > 29 || longest1 > 29 || ones > (128+overbal) || ones < (128-overbal) ) {
-			return 1;
+				return 1;
 		}
 		return 0;
 	}
@@ -3868,24 +4627,22 @@ SaltyRNG.sign = function( msg ) {
 			//console.log( "Feed message", msg );
 			signEntropy.feed( msg );
 
-			{
-				id = SaltyRNG.id();
-				DecodeBase64Into( nextSalt, id );
-				signEntropy.feed( nextSalt );
-				var bytes = signEntropy.getBuffer( 256 );
-				if( signCheck( bytes ) ) ; else {
-					id = null;
-				}
+			id = SaltyRNG.id();
+			DecodeBase64Into( nextSalt, id );
+			signEntropy.feed( nextSalt );
+			var bytes = signEntropy.getBuffer( 256 );
+			if( !signCheck( bytes ) ) {
+				id = null;
 			}
 		} while( !id );
 		return id;
-		
+
 };
 
-SaltyRNG.verify = function( msg, id  ) {
+SaltyRNG.verify = function( msg, id	) {
 		if( !signEntropy ) {
-			signEntropy = SaltyRNG( null);
-			signEntropy.initialEntropy = null;
+				signEntropy = SaltyRNG( null);
+				signEntropy.initialEntropy = null;
 		}
 		signEntropy.reset();
 		//console.log( "Feed message.", msg );
@@ -3900,12 +4657,12 @@ SaltyRNG.verify = function( msg, id  ) {
 
 
 function base64ArrayBuffer(arrayBuffer) {
-  var base64    = '';
+  var base64	= '';
 
-  var bytes         = new Uint8Array(arrayBuffer);
-  var byteLength    = bytes.byteLength;
+  var bytes			= new Uint8Array(arrayBuffer);
+  var byteLength	= bytes.byteLength;
   var byteRemainder = byteLength % 3;
-  var mainLength    = byteLength - byteRemainder;
+  var mainLength	= byteLength - byteRemainder;
 
   var a, b, c, d;
   var chunk;
@@ -3913,33 +4670,33 @@ function base64ArrayBuffer(arrayBuffer) {
   //console.log( "buffer..", arrayBuffer )
   // Main loop deals with bytes in chunks of 3
   for (var i = 0; i < mainLength; i = i + 3) {
-    // Combine the three bytes into a single integer
-    chunk = (bytes[i] << 16) | (bytes[i + 1] << 8) | bytes[i + 2];
+	// Combine the three bytes into a single integer
+	chunk = (bytes[i] << 16) | (bytes[i + 1] << 8) | bytes[i + 2];
 
-    // Use bitmasks to extract 6-bit segments from the triplet
-    a = (chunk & 16515072) >> 18; // 16515072 = (2^6 - 1) << 18
-    b = (chunk & 258048)   >> 12; // 258048   = (2^6 - 1) << 12
-    c = (chunk & 4032)     >>  6; // 4032     = (2^6 - 1) << 6
-    d = chunk & 63;               // 63       = 2^6 - 1
+	// Use bitmasks to extract 6-bit segments from the triplet
+	a = (chunk & 16515072) >> 18; // 16515072 = (2^6 - 1) << 18
+	b = (chunk & 258048)	>> 12; // 258048	= (2^6 - 1) << 12
+	c = (chunk & 4032)		>>	6; // 4032		= (2^6 - 1) << 6
+	d = chunk & 63;					// 63		= 2^6 - 1
 
-    // Convert the raw binary segments to the appropriate ASCII encoding
-    base64 += encodings[a] + encodings[b] + encodings[c] + encodings[d];
+	// Convert the raw binary segments to the appropriate ASCII encoding
+	base64 += encodings[a] + encodings[b] + encodings[c] + encodings[d];
   }
 
   // Deal with the remaining bytes and padding
   if (byteRemainder == 1) {
-    chunk = bytes[mainLength];
-    a = (chunk & 252) >> 2; // 252 = (2^6 - 1) << 2
-    // Set the 4 least significant bits to zero
-    b = (chunk & 3)   << 4; // 3   = 2^2 - 1
-    base64 += encodings[a] + encodings[b] + '==';
+	chunk = bytes[mainLength];
+	a = (chunk & 252) >> 2; // 252 = (2^6 - 1) << 2
+	// Set the 4 least significant bits to zero
+	b = (chunk & 3)	<< 4; // 3	= 2^2 - 1
+	base64 += encodings[a] + encodings[b] + '==';
   } else if (byteRemainder == 2) {
-    chunk = (bytes[mainLength] << 8) | bytes[mainLength + 1];
-    a = (chunk & 64512) >> 10; // 64512 = (2^6 - 1) << 10
-    b = (chunk & 1008)  >>  4; // 1008  = (2^6 - 1) << 4
-    // Set the 2 least significant bits to zero
-    c = (chunk & 15)    <<  2; // 15    = 2^4 - 1
-    base64 += encodings[a] + encodings[b] + encodings[c] + '=';
+	chunk = (bytes[mainLength] << 8) | bytes[mainLength + 1];
+	a = (chunk & 64512) >> 10; // 64512 = (2^6 - 1) << 10
+	b = (chunk & 1008)	>>	4; // 1008	= (2^6 - 1) << 4
+	// Set the 2 least significant bits to zero
+	c = (chunk & 15)		<<	2; // 15	= 2^4 - 1
+	base64 += encodings[a] + encodings[b] + encodings[c] + '=';
   }
   //console.log( "dup?", base64)
   return base64
@@ -3948,24 +4705,24 @@ function base64ArrayBuffer(arrayBuffer) {
 
 function DecodeBase64Into( out, buf ) {
 	var outsize = 0;
-	// if the buffer is truncated in length, use that as the 
+	// if the buffer is truncated in length, use that as the
 	// constraint, and if 1 char results with 6 bits, do not
 	// count that as a whole byte of output.
-        if( !out ) {
+		if( !out ) {
 		if( buf.length % 4 == 1 )
-			outsize = (((buf.length + 3) / 4) * 3) - 3;
+				outsize = (((buf.length + 3) / 4) * 3) - 3;
 		else if( buf.length % 4 == 2 )
-			outsize = (((buf.length + 3) / 4) * 3) - 2;
-		else if( buf.length % 4 == 3 )
-			outsize = (((buf.length + 3) / 4) * 3) - 1;
-		else if( buf[buf.length - 1] == '=' ) {
-			if( buf[buf.length - 2] == '=' )
 				outsize = (((buf.length + 3) / 4) * 3) - 2;
-			else
+		else if( buf.length % 4 == 3 )
 				outsize = (((buf.length + 3) / 4) * 3) - 1;
+		else if( buf[buf.length - 1] == '=' ) {
+				if( buf[buf.length - 2] == '=' )
+					outsize = (((buf.length + 3) / 4) * 3) - 2;
+				else
+					outsize = (((buf.length + 3) / 4) * 3) - 1;
 		}
 		else
-			outsize = (((buf.length + 3) / 4) * 3);
+				outsize = (((buf.length + 3) / 4) * 3);
 		out = new Uint8Array( outsize );
 	}
 
@@ -3977,7 +4734,7 @@ function DecodeBase64Into( out, buf ) {
 		var index1 = decodings[buf[n*4+1]];
 		var index2 = decodings[buf[n*4+2]];
 		var index3 = decodings[buf[n*4+3]];
-		
+
 		out[n*3+0] = (( index0 ) << 2 | ( index1 ) >> 4);
 		out[n*3+1] = (( index1 ) << 4 | ( ( ( index2 ) >> 2 ) & 0x0f ));
 		out[n*3+2] = (( index2 ) << 6 | ( ( index3 ) & 0x3F ));
@@ -3995,11 +4752,11 @@ function DecodeBase64Into( out, buf ) {
 
 
 var xor_code_encodings = {};//'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_'
-for( var a = 0; a < encodings.length; a++  ) {
-   var r = (xor_code_encodings[encodings[a]]={} );
-   for( var b = 0; b < encodings.length; b++  ) {
+for( var a = 0; a < encodings.length; a++	) {
+	var r = (xor_code_encodings[encodings[a]]={} );
+	for( var b = 0; b < encodings.length; b++	) {
 	r[encodings[b]] = encodings[a^b];
-   }
+	}
 }
 xor_code_encodings['='] = {'=': '='};
 
@@ -4036,31 +4793,31 @@ function txor(a,b) {
 SaltyRNG.u16xor=txor;
 
 function makeXKey( key, step ) {
-    return { key : key, keybuf: key?base64ArrayBuffer(key):null, step: step?step:0
+	return { key : key, keybuf: key?base64ArrayBuffer(key):null, step: step?step:0
 	, setKey(key,step) { this.key = key; this.keybuf = DecodeBase64Into( new Uint8Array(Math.ceil(key.length*3/4)), key); this.step = step?step:0; } };
 }
 
 function makeU16Key( ) {
-    return SaltyRNG.u16generator();
+	return SaltyRNG.u16generator();
 }
 
 SaltyRNG.xkey = makeXKey;
 SaltyRNG.ukey = makeU16Key;
 
 
-//   0x xx xx xx     7 bits
-//   10 xx xx xx   0  continuation byte
-//   mask 3f
-//   11 0x xx xx   6  8-11 bits
-//       X XX X_  0x1E  ( required bits )  0x1 allowed bits on first byte
-//   11 10 xx xx   12  12-16 bits
-//         XX XX   10 X_ __ __   required bits  0x1F (allowed bits on second)
-//   11 11 0x xx   18  17-21 bits
-//          X XX   10 XX __ __   0xF (allowed bits on second)
-//   11 11 10 xx   24  22-26 bits
-//            XX   10 XX X_ __   0x7 (allowed bits on second byte)
-//   11 11 11 0x   30  27-31 bits
-//             X   10 XX XX __  0x3 (allowed bits on second byte)
+//	0x xx xx xx		7 bits
+//	10 xx xx xx	0	continuation byte
+//	mask 3f
+//	11 0x xx xx	6	8-11 bits
+//			X XX X_	0x1E	( required bits )	0x1 allowed bits on first byte
+//	11 10 xx xx	12  12-16 bits
+//			XX XX	10 X_ __ __	required bits	0x1F (allowed bits on second)
+//	11 11 0x xx	18  17-21 bits
+//				X XX	10 XX __ __	0xF (allowed bits on second)
+//	11 11 10 xx	24  22-26 bits
+//				XX	10 XX X_ __	0x7 (allowed bits on second byte)
+//	11 11 11 0x	30  27-31 bits
+//					X	10 XX XX __  0x3 (allowed bits on second byte)
 
 function u8xor_node(a,b) {
 	let buf = Buffer.from(a, 'utf8');
@@ -4074,23 +4831,23 @@ function u8xor_node(a,b) {
 	b.step %= keylen;
 	let _mask = 0x3F;
 	let l = 0;
-        //console.log( "Decode length:", buf.length );
+		//console.log( "Decode length:", buf.length );
 	for( var n = 0; n < buf.length; n++ ) {
 		let v = buf[n];
 		let mask = _mask;
 
-		if( (v & 0x80) == 0x00 )      { if( l ) throw new Error( "short utf8 sequence found" ); mask=0x3f; _mask = 0x3f; }
+		if( (v & 0x80) == 0x00 )		{ if( l ) throw new Error( "short utf8 sequence found" ); mask=0x3f; _mask = 0x3f; }
 		else if( (v & 0xC0) == 0x80 ) { if( !l ) throw new Error( "invalid utf8 sequence" ); l--; _mask = 0x3f; }
-		else if( (v & 0xE0) == 0xC0 ) { if( l ) throw new Error( "short utf8 sequence found" ); l = 1; mask=0x1;_mask = 0x3f; }  // 6 + 1 == 7
-		else if( (v & 0xF0) == 0xE0 ) { if( l ) throw new Error( "short utf8 sequence found" ); l = 2; mask=0;  _mask = 0x1f; }  // 6 + 5 + 0 == 11 
-		else if( (v & 0xF8) == 0xF0 ) { if( l ) throw new Error( "short utf8 sequence found" ); l = 3; mask=0;  _mask = 0x0f; }  // 6(2) + 4 + 0 == 16
-		else if( (v & 0xFC) == 0xF8 ) { if( l ) throw new Error( "short utf8 sequence found" ); l = 4; mask=0;  _mask = 0x07; }  // 6(3) + 3 + 0 == 21
-		else if( (v & 0xFE) == 0xFC ) { if( l ) throw new Error( "short utf8 sequence found" ); l = 5; mask=0;  _mask = 0x03; }  // 6(4) + 2 + 0 == 26
+		else if( (v & 0xE0) == 0xC0 ) { if( l ) throw new Error( "short utf8 sequence found" ); l = 1; mask=0x1;_mask = 0x3f; }	// 6 + 1 == 7
+		else if( (v & 0xF0) == 0xE0 ) { if( l ) throw new Error( "short utf8 sequence found" ); l = 2; mask=0;	_mask = 0x1f; }	// 6 + 5 + 0 == 11
+		else if( (v & 0xF8) == 0xF0 ) { if( l ) throw new Error( "short utf8 sequence found" ); l = 3; mask=0;	_mask = 0x0f; }	// 6(2) + 4 + 0 == 16
+		else if( (v & 0xFC) == 0xF8 ) { if( l ) throw new Error( "short utf8 sequence found" ); l = 4; mask=0;	_mask = 0x07; }	// 6(3) + 3 + 0 == 21
+		else if( (v & 0xFE) == 0xFC ) { if( l ) throw new Error( "short utf8 sequence found" ); l = 5; mask=0;	_mask = 0x03; }	// 6(4) + 2 + 0 == 26
 
 		if( mask )
-			outBuf[n] = (v & ~mask ) | ( u8xor_code_encodings2[ ((v & mask)<<7) + (c[(n+o)%(keylen)]) ] & mask );
+				outBuf[n] = (v & ~mask ) | ( u8xor_code_encodings2[ ((v & mask)<<7) + (c[(n+o)%(keylen)]) ] & mask );
 		else
-			outBuf[n] = v;
+				outBuf[n] = v;
 	}
 	return outBuf.toString( "utf8" );
 }
@@ -4108,23 +4865,23 @@ function u8xor(a,b) {
 	b.step %= keylen;
 	let _mask = 0x3F;
 	let l = 0;
-	
+
 	for( let n = 0; n < buf.length; n++ ) {
 		let v = buf[n];
 		let mask = _mask;
 
-		if( (v & 0x80) == 0x00 )      { if( l ) throw new Error( "short utf8 sequence found" ); mask=0x3f; _mask = 0x3f; }
+		if( (v & 0x80) == 0x00 )		{ if( l ) throw new Error( "short utf8 sequence found" ); mask=0x3f; _mask = 0x3f; }
 		else if( (v & 0xC0) == 0x80 ) { if( !l ) throw new Error( "invalid utf8 sequence" ); l--; _mask = 0x3f; }
-		else if( (v & 0xE0) == 0xC0 ) { if( l ) throw new Error( "short utf8 sequence found" ); l = 1; mask=0x1;_mask = 0x3f; }  // 6 + 1 == 7
-		else if( (v & 0xF0) == 0xE0 ) { if( l ) throw new Error( "short utf8 sequence found" ); l = 2; mask=0;  _mask = 0x1f; }  // 6 + 5 + 0 == 11 
-		else if( (v & 0xF8) == 0xF0 ) { if( l ) throw new Error( "short utf8 sequence found" ); l = 3; mask=0;  _mask = 0x0f; }  // 6(2) + 4 + 0 == 16
-		else if( (v & 0xFC) == 0xF8 ) { if( l ) throw new Error( "short utf8 sequence found" ); l = 4; mask=0;  _mask = 0x07; }  // 6(3) + 3 + 0 == 21
-		else if( (v & 0xFE) == 0xFC ) { if( l ) throw new Error( "short utf8 sequence found" ); l = 5; mask=0;  _mask = 0x03; }  // 6(4) + 2 + 0 == 26
+		else if( (v & 0xE0) == 0xC0 ) { if( l ) throw new Error( "short utf8 sequence found" ); l = 1; mask=0x1;_mask = 0x3f; }	// 6 + 1 == 7
+		else if( (v & 0xF0) == 0xE0 ) { if( l ) throw new Error( "short utf8 sequence found" ); l = 2; mask=0;	_mask = 0x1f; }	// 6 + 5 + 0 == 11
+		else if( (v & 0xF8) == 0xF0 ) { if( l ) throw new Error( "short utf8 sequence found" ); l = 3; mask=0;	_mask = 0x0f; }	// 6(2) + 4 + 0 == 16
+		else if( (v & 0xFC) == 0xF8 ) { if( l ) throw new Error( "short utf8 sequence found" ); l = 4; mask=0;	_mask = 0x07; }	// 6(3) + 3 + 0 == 21
+		else if( (v & 0xFE) == 0xFC ) { if( l ) throw new Error( "short utf8 sequence found" ); l = 5; mask=0;	_mask = 0x03; }	// 6(4) + 2 + 0 == 26
 
 		if( mask )
-			outBuf[n] = (v & ~mask ) | ( u8xor_code_encodings2[ ((v & mask)<<7) + (c[(n+o)%(keylen)]) ] & mask );
+				outBuf[n] = (v & ~mask ) | ( u8xor_code_encodings2[ ((v & mask)<<7) + (c[(n+o)%(keylen)]) ] & mask );
 		else
-			outBuf[n] = v;
+				outBuf[n] = v;
 	}
 	//console.log( "buf" , buf.toString('hex') );
 	//console.log( "buf" , outBuf.toString('hex') );
@@ -4142,64 +4899,64 @@ var TE;
 
 if( typeof TextDecoder === "undefined" ) {
 	function myTextEncoder() {
-		this.encode = function(s) {	
-			var chars = [...s];
-			var len = 0;
-			for( var n = 0; n < chars.length; n++ ) {
-				var chInt = chars[n].codePointAt(0);
-				if( chInt < 128 ) 
-					len++;
-				else if( chInt < 0x800 ) 
-					len += 2;
-				else if( chInt < 0x10000 ) 
-					len += 3;
-				else if( chInt < 0x110000 ) 
-					len += 4;
-			}
-			var out = new Uint8Array( len );
-			len = 0;			
-			for( var n = 0; n < chars.length; n++ ) {
-				var chInt = chars[n].codePointAt(0);
-				if( chInt < 128 ) 
-					out[len++] = chInt;
-				else if( chInt < 0x800 ) {
-					out[len++] = ( (chInt & 0x7c0) >> 6 ) | 0xc0;
-					out[len++] = ( (chInt & 0x03f) ) | 0x80;
-				} else if( chInt < 0x10000 ) {
-					out[len++] = ( (chInt & 0xf000) >> 12 ) | 0xE0;
-					out[len++] = ( (chInt & 0x0fc0) >> 6 ) | 0x80;
-					out[len++] = ( (chInt & 0x003f) ) | 0x80;
-				} else if( chInt < 0x110000 ) {
-					out[len++] = ( (chInt & 0x01c0000) >> 18 ) | 0xF0;
-					out[len++] = ( (chInt & 0x003f000) >> 12 ) | 0xE0;
-					out[len++] = ( (chInt & 0x0000fc0) >> 6 ) | 0x80;
-					out[len++] = ( (chInt & 0x000003f) ) | 0x80;
+		this.encode = function(s) {
+				var chars = [...s];
+				var len = 0;
+				for( var n = 0; n < chars.length; n++ ) {
+					var chInt = chars[n].codePointAt(0);
+					if( chInt < 128 )
+						len++;
+					else if( chInt < 0x800 )
+						len += 2;
+					else if( chInt < 0x10000 )
+						len += 3;
+					else if( chInt < 0x110000 )
+						len += 4;
 				}
-			}
-			return out;
+				var out = new Uint8Array( len );
+				len = 0;
+				for( var n = 0; n < chars.length; n++ ) {
+					var chInt = chars[n].codePointAt(0);
+					if( chInt < 128 )
+						out[len++] = chInt;
+					else if( chInt < 0x800 ) {
+						out[len++] = ( (chInt & 0x7c0) >> 6 ) | 0xc0;
+						out[len++] = ( (chInt & 0x03f) ) | 0x80;
+					} else if( chInt < 0x10000 ) {
+						out[len++] = ( (chInt & 0xf000) >> 12 ) | 0xE0;
+						out[len++] = ( (chInt & 0x0fc0) >> 6 ) | 0x80;
+						out[len++] = ( (chInt & 0x003f) ) | 0x80;
+					} else if( chInt < 0x110000 ) {
+						out[len++] = ( (chInt & 0x01c0000) >> 18 ) | 0xF0;
+						out[len++] = ( (chInt & 0x003f000) >> 12 ) | 0xE0;
+						out[len++] = ( (chInt & 0x0000fc0) >> 6 ) | 0x80;
+						out[len++] = ( (chInt & 0x000003f) ) | 0x80;
+					}
+				}
+				return out;
 		};
 	}
 	function myTextDecoder() {
 		this.decode = function(buf) {
-			var out = '';
-			for( var n = 0; n < buf.length; n++ ) {
-				if( ( buf[n]& 0x80 ) == 0 )
-					out += String.fromCodePoint( buf[n] );
-				else if( ( buf[n] & 0xC0 ) == 0x80 ) ; else if( ( buf[n] & 0xE0 ) == 0xC0 ) {
-					out += String.fromCodePoint( ( ( buf[n] & 0x1f ) << 6 ) | ( buf[n+1] & 0x3f ) );
-					n++;
-				} else if( ( buf[n] & 0xF0 ) == 0xE0 ) {
-					out += String.fromCodePoint( ( ( buf[n] & 0xf ) << 12 ) | ( ( buf[n+1] & 0x3f ) << 6 ) | ( buf[n+2] & 0x3f ) );
-					n+=2;
-				} else if( ( buf[n] & 0xF8 ) == 0xF0 ) {
-					out += String.fromCodePoint( ( ( buf[n] & 0x7 ) << 18 ) | ( ( buf[n+1] & 0x3f ) << 12 ) | ( ( buf[n+2] & 0x3f ) << 6 ) | ( buf[n+3] & 0x3f ) );
-					n+=3;
-				} else if( ( buf[n] & 0xFC ) == 0xF8 ) {
-					out += String.fromCodePoint( ( ( buf[n] & 0x3 ) << 24 ) | ( ( buf[n+1] & 0x3f ) << 18 ) | ( ( buf[n+2] & 0x3f ) << 12 ) | ( ( buf[n+3] & 0x3f ) << 6 ) | ( buf[n+4] & 0x3f ) );
-					n+=4;
+				var out = '';
+				for( var n = 0; n < buf.length; n++ ) {
+					if( ( buf[n]& 0x80 ) == 0 )
+						out += String.fromCodePoint( buf[n] );
+					else if( ( buf[n] & 0xC0 ) == 0x80 ) ; else if( ( buf[n] & 0xE0 ) == 0xC0 ) {
+						out += String.fromCodePoint( ( ( buf[n] & 0x1f ) << 6 ) | ( buf[n+1] & 0x3f ) );
+						n++;
+					} else if( ( buf[n] & 0xF0 ) == 0xE0 ) {
+						out += String.fromCodePoint( ( ( buf[n] & 0xf ) << 12 ) | ( ( buf[n+1] & 0x3f ) << 6 ) | ( buf[n+2] & 0x3f ) );
+						n+=2;
+					} else if( ( buf[n] & 0xF8 ) == 0xF0 ) {
+						out += String.fromCodePoint( ( ( buf[n] & 0x7 ) << 18 ) | ( ( buf[n+1] & 0x3f ) << 12 ) | ( ( buf[n+2] & 0x3f ) << 6 ) | ( buf[n+3] & 0x3f ) );
+						n+=3;
+					} else if( ( buf[n] & 0xFC ) == 0xF8 ) {
+						out += String.fromCodePoint( ( ( buf[n] & 0x3 ) << 24 ) | ( ( buf[n+1] & 0x3f ) << 18 ) | ( ( buf[n+2] & 0x3f ) << 12 ) | ( ( buf[n+3] & 0x3f ) << 6 ) | ( buf[n+4] & 0x3f ) );
+						n+=4;
+					}
 				}
-			}
-			return out;
+				return out;
 		};
 	}
 	TD = new myTextDecoder();
