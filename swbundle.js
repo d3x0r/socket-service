@@ -1,3 +1,5 @@
+// GENERATED FILE -- do not edit.
+// Built from src/jsox.mjs by src-to-lib.mjs (npm run build); edits here are overwritten.
 //"use strict";
 // jsox.js
 // JSOX JavaScript Object eXchange. Inherits human features of comments
@@ -12,8 +14,7 @@
 //import util from 'util'; 
 
 const _JSON=JSON; // in case someone does something like JSON=JSOX; we still need a primitive _JSON for internal stringification
-//if( "undefined" === typeof exports )
-//	var exports = {};
+//const _exports = ( "undefined" === typeof exports ) ? {} : exports;
 
 /**
  * JSOX container for all JSOX methods.
@@ -22,7 +23,7 @@ const _JSON=JSON; // in case someone does something like JSON=JSOX; we still nee
 const JSOX = {};
 //const JSOX = (function ( JSOX ) {
 JSOX.JSOX = JSOX;
-JSOX.version = "1.2.125";
+JSOX.version = "1.2.132";
 const hasBigInt = (typeof BigInt === "function");
 const VALUE_UNDEFINED = -1;
 const VALUE_UNSET = 0;
@@ -123,6 +124,7 @@ const isKeywordValue = ( value_type )=>( value_type === VALUE_TRUE
 // arriving where a value is already held begins a second value.
 const isWhitespace = ( cInt )=>( cInt === 32/*' '*/ || cInt === 9/*'\t'*/
                               || cInt === 10/*'\n'*/ || cInt === 13/*'\r'*/
+                              || cInt === 11/*VT*/ || cInt === 12/*FF*/
                               || cInt === 0xFEFF/*ZWNBS*/
                               || cInt === 0x2028/*LS*/ || cInt === 0x2029/*PS*/ );
 
@@ -267,6 +269,31 @@ let toProtoTypes = new WeakMap();
 let toObjectTypes = new Map();
 let fromProtoTypes = new Map();
 let commonClasses = [];
+// commonClasses indexed by field tag, so matchObject() does not scan the list
+let commonClassesByTag = new Map();
+
+// The conversions that turn a tag back into its type.  These used to be registered
+// only inside JSOX.stringifier(), which parse() never calls, so a process that only
+// parsed got none of them: `JSOX.parse('map{a:1}')` handed back a plain object
+// wearing the tag's synthetic prototype instead of a Map, and a regex tag handed back
+// the string.  `JSOX.parse(JSOX.stringify(m))` looked right only because the stringify
+// had run first and left them behind.  The `to` side still lives there, since those
+// converters close over the stringifier's own quoting.
+function initFromPrototypes() {
+	if( fromProtoTypes.get( "map" ) ) return;
+	fromProtoTypes.set( "regex", { protoCon:RegExp, cb:function (field,val){
+		const match = /^\/((?:\\.|[^\\/])*)\/([a-z]*)$/i.exec(val);
+		return match?new RegExp( match[1], match[2] ):new RegExp( val );
+	} } );
+	fromProtoTypes.set( "map", { protoCon:Map, cb:function (field,val){
+		if( field ) {
+			this.set( field, val );
+			return undefined;
+		}
+		return this;
+	} } );
+}
+initFromPrototypes();
 
 /**
  * reset JSOX parser entirely; clears all type mappings
@@ -278,12 +305,17 @@ JSOX.reset = function() {
 	toObjectTypes = new Map();
 	fromProtoTypes = new Map();
 	commonClasses = [];
+	commonClassesByTag = new Map();
 	// The pooled parse level is a stack pointer for re-entrant parse() calls, and only
 	// the "returned a value" exit pops it -- a parse that threw, or one that completed
 	// with no value, leaves it raised, so every later parse() runs on a different pooled
 	// parser.  That is the state a caller after a deliberate failure needs cleared, which
 	// is what this is for.
 	_parse_level = 0;
+	// The built-in `from` conversions are not a caller's registrations; clearing them
+	// would leave a parser that no longer knows its own tags.  They used to come back
+	// only when something was stringified next, which is the same gap this closes.
+	initFromPrototypes();
 };
 
 /**
@@ -296,6 +328,26 @@ JSOX.reset = function() {
 class DeferredRef {
 	constructor( path, cause ) { this.path = path; this.cause = cause; }
 }
+
+/* STORING A PARSED FIELD -- why every `elements[val.name] = x` below is guarded.
+ *
+ * Plain assignment is wrong for exactly one name: '__proto__' reaches the accessor
+ * inherited from Object.prototype instead of making an own property, so the field's
+ * value silently became the object's prototype -- `{"__proto__":{"isAdmin":true}}` left
+ * an object where Object.keys(), JSOX.stringify() and any schema check saw nothing,
+ * while `o.isAdmin` still read the document's value.  A primitive there was dropped
+ * outright, since the setter ignores a non-object.  JSON.parse() makes a plain own
+ * property of it, and the README offers this parser as a reader of JSON, so it does too.
+ *
+ * '__proto__' is the only accessor on Object.prototype (no other name, and no symbol),
+ * so one name test covers it; a list is not needed.  The test costs nothing, where
+ * defining every field unconditionally measured about 5x an assignment per field --
+ * hence the fast path for every other name.  Once the own property exists, ordinary
+ * assignment updates it, so the later fixup and reviver paths need no guard.
+ *
+ * Written out at each site rather than called: the guard is two lines, and a call per
+ * field is not.
+ */
 
 /**
  * Second pass: once the value is complete, every reference path resolves by plain
@@ -376,7 +428,9 @@ JSOX.begin = function( cb, reviver ) {
 			className : null,
 		};
 	
-	const pos = { line:1, col:1 };
+	// col is incremented as each character is taken, so it starts at 0 and the first
+	// character of a line reports as column 1.
+	const pos = { line:1, col:0 };
 	let	n = 0;
 	let     str;
 	let	localFromProtoTypes = new Map();
@@ -439,11 +493,27 @@ JSOX.begin = function( cb, reviver ) {
 			}
 		},
 		classes = [],  // class templates that have been defined.
+		// classes indexed by name; without this, every Name{...} definition scanned
+		// the whole list, making a document of N definitions cost O(N^2).
+		classesByName = new Map(),
 		protoTypes = {},
 		current_proto = null,  // the current class being defined or being referenced.
 		current_class = null,  // the current class being defined or being referenced.
 		current_class_field = 0,
 		arrayType = -1,  // the current class being defined or being referenced.
+		// A key that is an object or an array.  The opening bracket acts as the quote:
+		// the text is copied out verbatim until the matching close, counting nesting and
+		// stepping over anything inside a string, and is then parsed on its own to get
+		// the key.  `nameIsComplex` says the collected name is JSOX text rather than a
+		// field name, and only a type whose `from` handler takes the key -- a map -- can
+		// accept one.
+		gatheringComplexName = false,
+		// the closers still owed, innermost last; a '}' closes only a '{'
+		complexNameStack = [],
+		complexNameQuote = 0,
+		complexNameEscape = false,
+		complexNameComment = 0,
+		nameIsComplex = false,
 		parse_context = CONTEXT_UNKNOWN,
 		comment = 0,
 		fromHex = false,
@@ -508,7 +578,12 @@ JSOX.begin = function( cb, reviver ) {
 		 * @param {(any)=>any} f 
 		 */
 		fromJSOX( prototypeName, o, f ) {
-			if( localFromProtoTypes.get(prototypeName) ) throw new Error( "Existing fromJSOX has been registered for prototype" );
+			// A tag the data registered is not a registration the application made, and
+			// must not stand in the way of one: having parsed a document that used
+			// `point{...}`, registering the real conversion for `point` threw "Existing
+			// fromJSOX has been registered for prototype".
+			const registered = localFromProtoTypes.get( prototypeName );
+			if( registered && !registered.synthetic ) throw new Error( "Existing fromJSOX has been registered for prototype" );
 			function privateProto() { }
 			if( !o ) o = privateProto;
 			if( o && !("constructor" in o )){
@@ -526,6 +601,11 @@ JSOX.begin = function( cb, reviver ) {
 				if( comment === 4 ) throwEndError( "Incomplete '/* *' close at end of document" );
 			}
 			if( gatheringString ) throwEndError( "Incomplete string" );
+			if( context_stack.length ) {
+				// something was opened ('[' or '{') and never closed.
+				const what = ( parse_context === CONTEXT_IN_ARRAY )?"array":"object";
+				throwEndError( `Unexpected end of document; ${context_stack.length} open ${context_stack.length>1?"containers":"container"} (innermost ${what})` );
+			}
 		},
 		value() {
 			this.finalError();
@@ -550,7 +630,21 @@ JSOX.begin = function( cb, reviver ) {
 			elements = undefined;
 			parse_context = CONTEXT_UNKNOWN;
 			classes = [];
+			classesByName = new Map();
 			protoTypes = {};
+			// Tags that came from the data rather than from the application.  A document
+			// that uses `point{x:1,y:2}` registers `point` here so the rest of it -- and
+			// the rest of a stream -- can use the tag; parse() pools its parsers and
+			// resets one per document, and these used to survive that.  The next document
+			// could then no longer *define* the tag: `point{x,y}` found the registration,
+			// took the collect-an-object path instead of the define-a-class one and failed
+			// with "State error; comma in field name and/or lost the class".  Nothing a
+			// server parsed was ever released either.  A registration the application made
+			// with fromJSOX() is not ours to drop, so only the synthetic ones go.  reset()
+			// is not called between the values of a stream, so a tag defined earlier in a
+			// stream still applies to the rest of it.
+			for( const [ tagName, entry ] of localFromProtoTypes )
+				if( entry && entry.synthetic ) localFromProtoTypes.delete( tagName );
 			current_proto = null;
 			current_class = null;
 			current_class_field = 0;
@@ -560,7 +654,7 @@ JSOX.begin = function( cb, reviver ) {
 			val.className = null;
 			val.contains = null;
 			pos.line = 1;
-			pos.col = 1;
+			pos.col = 0;
 			negative = false;
 			comment = 0;
 			completed = false;
@@ -576,6 +670,12 @@ JSOX.begin = function( cb, reviver ) {
 			// a typed array. (Objects kept working, which is what hid it.)
 			arrayType = -1;
 			gatheringNumber = false;
+			gatheringComplexName = false;
+			complexNameStack.length = 0;
+			complexNameQuote = 0;
+			complexNameEscape = false;
+			complexNameComment = 0;
+			nameIsComplex = false;
 			signPending = false;
 			redefineClass = false;
 			rootObject = null;
@@ -598,6 +698,9 @@ JSOX.begin = function( cb, reviver ) {
 		 * @param {string} msg 
 		 */
 		write(msg) {
+			// write() is the push interface; values only leave it through the callback.
+			// parse() drives the same parser through _write()/value() and needs no callback.
+			if( !cb ) throw new Error( "Callback function must be passed to begin, or you can't get values from the stream." );
 			let retcode;
 			if (typeof msg !== "string" && typeof msg !== "undefined") msg = String(msg);
 			if( !status ) throw new Error( "Parser is still in an error state, please reset before resuming" );
@@ -672,6 +775,17 @@ JSOX.begin = function( cb, reviver ) {
 			let input;
 			let buf;
 			let retval = 0;
+			// Line bookkeeping for a character that has just been taken (n is past it).
+			// CR, LF, LS and PS each end a line; a CR directly followed by LF counts once,
+			// at the LF.  Column resets to 0 so the next character lands on column 1.
+			function countLine( cInt ) {
+				if( cInt === 13/*'\r'*/ ) {
+					if( n < buf.length && buf.charCodeAt( n ) === 10 ) return;
+				}
+				else if( cInt !== 10/*'\n'*/ && cInt !== 0x2028 && cInt !== 0x2029 ) return;
+				pos.line++;
+				pos.col = 0;
+			}
 			function throwError( leader, c ) {
 				throw new Error( `${leader} '${String.fromCodePoint( c )}' unexpected at ${n} (near '${buf.substr(n>4?(n-4):0,n>4?3:(n-1))}[${String.fromCodePoint( c )}]${buf.substr(n, 10)}') [${pos.line}:${pos.col}]`);
 			}
@@ -683,18 +797,114 @@ JSOX.begin = function( cb, reviver ) {
 				//val.className = null;
 			}
 
+			// The opening '{' or '[' of a key, which is copied as text rather than parsed
+			// in place: a key is a field name everywhere else, and the state machine has
+			// no reading for a container there.  The bracket is the quote.
+			function startComplexName( str ) {
+				gatheringComplexName = true;
+				complexNameStack.length = 0;
+				complexNameStack.push( str === '{' ? 125/*'}'*/ : 93/*']'*/ );
+				complexNameQuote = 0;
+				complexNameEscape = false;
+				complexNameComment = 0;
+				nameIsComplex = true;
+				// A tag collected just before the bracket is part of the key -- `ref[1]`,
+				// `tag{a:1}` -- so the text already gathered continues here; a bare bracket
+				// starts the text itself.
+				val.string = ( val.string || '' ) + str;
+			}
+
+			// One character of such a key.  Brackets nest; a string is stepped over whole,
+			// since a bracket inside one is text and not structure, and a backslash inside
+			// a string hides the next character including its own closing quote.  (A
+			// bracket inside a comment is not accounted for; a stringifier does not write
+			// comments, and one written by hand inside a key would end it early.)
+			function gatherComplexName( cInt, str ) {
+				val.string += str;
+				if( complexNameComment ) {
+					if( complexNameComment === 1 ) {
+						// a '/' was seen; only a second '/' or a '*' makes it a comment, and
+						// anything else is an ordinary character that still has to be weighed
+						if( cInt === 47/*'/'*/ ) { complexNameComment = 2; return; }
+						if( cInt === 42/*'*'*/ ) { complexNameComment = 3; return; }
+						complexNameComment = 0;
+					} else if( complexNameComment === 2 ) {
+						if( cInt === 10 || cInt === 13 || cInt === 0x2028 || cInt === 0x2029 )
+							complexNameComment = 0;
+						return;
+					} else if( complexNameComment === 3 ) {
+						if( cInt === 42/*'*'*/ ) complexNameComment = 4;
+						return;
+					} else {
+						// a '*' was seen inside a block comment
+						if( cInt === 47/*'/'*/ ) complexNameComment = 0;
+						else if( cInt !== 42/*'*'*/ ) complexNameComment = 3;
+						return;
+					}
+				}
+				if( complexNameQuote ) {
+					if( complexNameEscape ) complexNameEscape = false;
+					else if( cInt === 92/*'\'*/ ) complexNameEscape = true;
+					else if( cInt === complexNameQuote ) complexNameQuote = 0;
+					return;
+				}
+				if( cInt === 34/*'"'*/ || cInt === 39/*'''*/ || cInt === 96/*'`'*/ ) {
+					complexNameQuote = cInt;
+					return;
+				}
+				if( cInt === 47/*'/'*/ ) {
+					// a comment can hold a bracket, and counting it would end the key early
+					complexNameComment = 1;
+					return;
+				}
+				if( cInt === 123/*'{'*/ ) { complexNameStack.push( 125/*'}'*/ ); return; }
+				if( cInt === 91/*'['*/ ) { complexNameStack.push( 93/*']'*/ ); return; }
+				if( cInt === 125/*'}'*/ || cInt === 93/*']'*/ ) {
+					// The closer has to match its opener.  Counting brackets without
+					// matching them let a stray one end the key early: `{ [ my-key:3 } }`
+					// is malformed, and the '}' would have closed the '['.
+					if( cInt !== complexNameStack[complexNameStack.length-1] ) {
+						gatheringComplexName = false;
+						nameIsComplex = false;
+						return throwError( "mismatched bracket in an object or array key;", cInt );
+					}
+					complexNameStack.pop();
+					if( !complexNameStack.length ) {
+						gatheringComplexName = false;
+						// a complete token; the ':' that follows takes it as the name
+						word = WORD_POS_AFTER_FIELD;
+					}
+				}
+			}
+
+			// The key itself, from the text that was copied out.  Parsed on its own, so a
+			// tag defined earlier in this document is not in scope for it.
+			function complexName( text ) {
+				if( !( current_proto && current_proto.protoDef && current_proto.protoDef.cb ) )
+					throw new Error( "an object or array key needs a type that accepts one, as `map` does: " + text );
+				return JSOX.parse( text );
+			}
+
 			function convertValue() {
 				let fp = null;
 				//_DEBUG_PARSING && console.log( "CONVERT VAL:", val );
 				switch( val.value_type ){
-				case VALUE_NUMBER:
-					//1502678337047
-					if( ( ( val.string.length > 13 ) || ( val.string.length == 13 && val[0]>'2' ) )
-					    && !date_format && !exponent_digit && !exponent_sign && !decimal ) {
-						isBigInt = true;
+				case VALUE_NUMBER: {
+					// A digit string is a number; only an `n` suffix asks for a BigInt.  That is
+					// what the C parser in sack does too, so the two agree, and it is what
+					// JSON.parse does: an integer past 2^53 arrives as the nearest double, and
+					// `n` is how the digits are kept.  This used to promote by counting characters
+					// -- every integer of 14 or more of them, so 10000000000000 (which a double
+					// holds exactly) came back as a BigInt -- and the 13-character arm tested
+					// `val[0]`, the value container rather than its text, so that arm never fired.
+					if( isBigInt ) {
+						if( !hasBigInt ) throw new Error( "no builtin BigInt()", 0 );
+						// The sign is held in `negative`, not in val.string, and this path used to
+						// ignore it, so `-5n` parsed as 5n.
+						const big = BigInt( val.string );
+						return negative ? -big : big;
 					}
-					if( isBigInt ) { if( hasBigInt ) return BigInt(val.string); else throw new Error( "no builtin BigInt()", 0 ) }
-					if( date_format ) { 
+					if( date_format ) {
 						const r = val.string.match(/\.(\d\d\d\d*)/ );
 						const frac = ( r )?( r )[1]:null;
 						if( !frac || (frac.length < 4) ) {
@@ -709,6 +919,7 @@ JSOX.begin = function( cb, reviver ) {
 						//const r = new Date( val.string ); if(isNaN(r.getTime())) throwError( "Bad number format", cInt ); return r;  
 					}
 					return  (negative?-1:1) * Number( val.string );
+				}
 				case VALUE_STRING:
 					if( val.className ) {
 						fp = localFromProtoTypes.get( val.className );
@@ -762,7 +973,16 @@ JSOX.begin = function( cb, reviver ) {
 						if( !fp )
 							fp = fromProtoTypes.get( val.className );
 						val.className = null;
-						if( fp && fp.cb ) return val.contains = fp.cb.call( val.contains ); 
+						// The final call settles the object's identity: it returns `this` or a
+						// replacement.  A reviver that falls off its end returns undefined, and
+						// taking that literally threw away everything just parsed; the
+						// typed-string path above already keeps the instance in that case, and
+						// keeping it is the only reading that cannot lose data.
+						if( fp && fp.cb ) {
+							const r = fp.cb.call( val.contains );
+							if( r !== undefined ) val.contains = r;
+							return val.contains;
+						}
 					}
 					return val.contains;
 				case VALUE_ARRAY:
@@ -971,8 +1191,13 @@ JSOX.begin = function( cb, reviver ) {
 						fp = localFromProtoTypes.get( val.className );
 						if( !fp )
 							fp = fromProtoTypes.get( val.className );
-						val.className = null; 
-						if( fp && fp.cb ) return fp.cb.call( val.contains ); 
+						val.className = null;
+						// same contract as the object case above: undefined from the final
+						// call means the reviver kept `this`, not that the array is gone.
+						if( fp && fp.cb ) {
+							const r = fp.cb.call( val.contains );
+							if( r !== undefined ) return r;
+						}
 					}
 					return val.contains;
 				default:
@@ -1058,7 +1283,11 @@ JSOX.begin = function( cb, reviver ) {
 			// `author{name} author{1,2}` parsed as {name:1,undefined:2}.  (sack dereferenced
 			// the missing entry instead and crashed outright.)
 			function nextClassField() {
-				if( elements && Object.keys( elements ).length > current_class_field )
+				// Only a named value taken before any positional one can leave a key here:
+				// the loose-then-named order is caught at the ':' instead (current_class_field
+				// > 0 there).  So this looks once per class body rather than once per field --
+				// counting every key on every field made a body of F fields cost O(F^2).
+				if( elements && current_class_field === 0 && Object.keys( elements ).length )
 					throwError( "class body mixes named and positional values; fault while parsing;", cInt );
 				const name = current_class.fields[current_class_field++];
 				if( undefined === name )
@@ -1072,8 +1301,10 @@ JSOX.begin = function( cb, reviver ) {
 					//elements[val.name] = val.contains;
 					const revived = reviveTaggedArray();
 					// the array was set into the field when it opened; replace it there
-					if( revived !== undefined && elements[val.name] === val.contains )
-						elements[val.name] = revived;
+					if( revived !== undefined && elements[val.name] === val.contains ) {
+						if( val.name === "__proto__" )	Object.defineProperty( elements, val.name, { value:revived, writable:true, enumerable:true, configurable:true } );
+						else elements[val.name] = revived;
+					}
 					RESET_VAL();
 					arrayType = -1;
 					return;
@@ -1091,11 +1322,15 @@ JSOX.begin = function( cb, reviver ) {
 					value = current_proto.protoDef.cb.call( elements, val.name, value );
 					// undefined means "the reviver handled it"; 0/false/null/"" are
 					// values it asked to store, and used to be silently dropped here
-					if( value !== undefined ) elements[val.name] = value;
+					if( value !== undefined ) {
+						if( val.name === "__proto__" )	Object.defineProperty( elements, val.name, { value:value, writable:true, enumerable:true, configurable:true } );
+						else elements[val.name] = value;
+					}
 					//elements = new current_proto.protoCon( elements );
 				}else {
 				        //_DEBUG_PARSING_DETAILS && console.log( "Default no special class reviver", val.name, value );
-					elements[val.name] = value;
+					if( val.name === "__proto__" )	Object.defineProperty( elements, val.name, { value:value, writable:true, enumerable:true, configurable:true } );
+					else elements[val.name] = value;
 				}
 				if( elements[val.name] instanceof DeferredRef )
 					noteDeferred( elements[val.name], elements, val.name );
@@ -1183,7 +1418,7 @@ JSOX.begin = function( cb, reviver ) {
 					openArray();
 				else if( cInt == 44/*','*/ ) ; else {
 					// ignore white space.
-					if( cInt == 32/*' '*/ || cInt == 13 || cInt == 10 || cInt == 9 || cInt == 0xFEFF || cInt == 0x2028 || cInt == 0x2029 ) {
+					if( cInt == 32/*' '*/ || cInt == 13 || cInt == 10 || cInt == 9 || cInt == 11/*VT*/ || cInt == 12/*FF*/ || cInt == 0xFEFF || cInt == 0x2028 || cInt == 0x2029 ) {
 						//_DEBUG_WHITESPACE && console.log( "IGNORE WHITESPACE" );
 						return;
 					}
@@ -1223,6 +1458,15 @@ JSOX.begin = function( cb, reviver ) {
 					if( cInt >= 0x10000 ) { str += buf.charAt(n); n++; }
 					//console.log( "gathering....", stringEscape, str, cInt, unicodeWide, stringHex, stringUnicode, hex_char_len );
 					pos.col++;
+					if( cr_escaped ) {
+						// A backslash before a line ending continues the string, and CR LF is one
+						// line ending, so an LF here belongs to the CR that set this.  Anything
+						// else -- including the closing quote -- is ordinary input rather than an
+						// escape; read as an escape, "a\<CR>bc" gave a backspace and
+						// 'a\<CR>n' a newline, where JavaScript reads both as a continuation.
+						cr_escaped = false;
+						if( cInt === 10/*'\n'*/ ) { countLine( cInt ); continue; }
+					}
 					if( cInt == start_c ) { //( cInt == 34/*'"'*/ ) || ( cInt == 39/*'\''*/ ) || ( cInt == 96/*'`'*/ ) )
 						if( stringEscape ) { 
 							if( stringHex )
@@ -1231,10 +1475,7 @@ JSOX.begin = function( cb, reviver ) {
 								throwError( "Incomplete long unicode sequence", cInt );
 							else if( unicodeWide )
 								throwError( "Incomplete unicode sequence", cInt );
-							if( cr_escaped ) {
-								cr_escaped = false;
-								retval = 1; // complete string, escaped \r
-							} else val.string += str;
+							val.string += str;
 							stringEscape = false; }
 						else {
 							// quote matches, and is not processing an escape sequence.
@@ -1299,20 +1540,17 @@ JSOX.begin = function( cb, reviver ) {
 						}
 						switch( cInt ) {
 						case 13/*'\r'*/:
+							// \\ \r : a continuation; if \n follows it is counted there.  The
+							// escape ends with the CR -- only the LF of a CR LF pair still belongs to it,
+							// and the cr_escaped test at the top of the loop takes care of that one.
 							cr_escaped = true;
-							pos.col = 1;
+							stringEscape = false;
+							countLine( cInt );
 							continue;
 						case 0x2028: // LS (Line separator)
 						case 0x2029: // PS (paragraph separate)
-							pos.col = 1;
-							// falls through
 						case 10/*'\n'*/:
-							if( !cr_escaped ) { // \\ \n
-								pos.col = 1;
-							} else { // \\ \r \n
-								cr_escaped = false;
-							}
-							pos.line++;
+							countLine( cInt );
 							break;
 						case 116/*'t'*/:
 							val.string += '\t';
@@ -1369,12 +1607,7 @@ JSOX.begin = function( cb, reviver ) {
 						}
 					}
 					else { /* any other character */
-						if( cr_escaped ) {
-							// \\ \r <any char>
-							cr_escaped = false;
-							pos.line++;
-							pos.col = 2; // this character is pos 1; and increment to be after it.
-						}
+						countLine( cInt );
 						val.string += str;
 					}
 				}
@@ -1387,15 +1620,15 @@ JSOX.begin = function( cb, reviver ) {
 				while( (_n = n) < buf.length ) {
 					str = buf.charAt(_n);
 					let cInt = buf.codePointAt(n++);
-					if( cInt >= 256 ) { 
-							pos.col -= n - _n;
+					if( cInt >= 256 ) {
+							// not counted yet, so nothing to give back
 							n = _n; // put character back in queue to process.
 							break;
-					} else {
-						//_DEBUG_PARSING_NUMBERS  && console.log( "in getting number:", n, cInt, String.fromCodePoint(cInt) );
-						if( cInt == 95 /*_*/ )
-							continue;
-						pos.col++;
+						} else {
+							//_DEBUG_PARSING_NUMBERS  && console.log( "in getting number:", n, cInt, String.fromCodePoint(cInt) );
+							pos.col++;
+							if( cInt == 95 /*_*/ )
+								continue;
 						// leading zeros should be forbidden.
 						if( cInt >= 48/*'0'*/ && cInt <= 57/*'9'*/ ) {
 							// A digit still has to be legal in the radix that was written.
@@ -1509,6 +1742,7 @@ JSOX.begin = function( cb, reviver ) {
 							}
 							if( cInt == 32/*' '*/
 							 || cInt == 13 || cInt == 10 || cInt == 9 || cInt == 47/*'/'*/ || cInt ==  35/*'#'*/
+							 || cInt == 11/*VT*/ || cInt == 12/*FF*/ || cInt == 0xFEFF/*ZWNBS*/ || cInt == 0x2028/*LS*/ || cInt == 0x2029/*PS*/
 							 || cInt == 44/*','*/ || cInt == 125/*'}'*/ || cInt == 93/*']'*/
 							 || cInt == 123/*'{'*/ || cInt == 91/*'['*/ || cInt == 34/*'"'*/ || cInt == 39/*'''*/ || cInt == 96/*'`'*/
 							 || cInt == 58/*':'*/ ) {
@@ -1557,7 +1791,7 @@ JSOX.begin = function( cb, reviver ) {
 							}
 						if( !protoDef || !protoDef.protoDef && val.string ) // class creation is redundant...
 						{
-							cls = classes.find( cls=>cls.name===val.string );
+							cls = classesByName.get( val.string );
 							//console.log( "Probably creating the Macro-Tag here?", cls )
 							if( !cls ) {
 								/* eslint-disable no-inner-declarations */
@@ -1571,6 +1805,7 @@ JSOX.begin = function( cb, reviver ) {
 								// constructor is privateProto itself (cf. localFromProtoTypes below)
 								, protoCon: (protoDef && protoDef.protoDef && protoDef.protoDef.protoCon) || privateProto.prototype.constructor
 								 , fields : [] } );
+								classesByName.set( cls.name, cls );
 								 nextMode = CONTEXT_CLASS_FIELD;
 							} else if( redefineClass ) {
 								//_DEBUG_PARSING && console.log( "redefine class..." );
@@ -1601,7 +1836,7 @@ JSOX.begin = function( cb, reviver ) {
 							tmpobj = new protoDef.protoDef.protoCon();
 						} else {
 							// look for a class type (shorthand) to recover.
-							cls = classes.find( cls=>cls.name === val.string );
+							cls = classesByName.get( val.string );
 							if( !cls )
 							{
 								/* eslint-disable no-inner-declarations */
@@ -1648,7 +1883,14 @@ JSOX.begin = function( cb, reviver ) {
 						//_DEBUG_PARSING_DETAILS && console.log( "B Stepping current class field:", val, current_class_field, val.name );
 					}
 					//_DEBUG_PARSING_DETAILS && console.log( "Setting element:", val.name, tmpobj );
-					elements[val.name] = tmpobj;
+					// A container is attached to its field as it opens, so that a reference
+					// inside it can already find it.  A key that is itself an object or an
+					// array cannot name a property -- it would be stored under
+					// "[object Object]" -- so that waits for the type's `from` handler when
+					// the value completes, which is the only thing that can hold such a key.
+					if( val.name !== null && typeof val.name === 'object' ) ;
+					else if( val.name === "__proto__" )	Object.defineProperty( elements, val.name, { value:tmpobj, writable:true, enumerable:true, configurable:true } );
+					else elements[val.name] = tmpobj;
 				}
 
 				old_context.context = parse_context;
@@ -1759,13 +2001,21 @@ JSOX.begin = function( cb, reviver ) {
 							//_DEBUG_PARSING_DETAILS && console.log( "(need to do fromprototoypes here) object:", val, value );
 							if( current_proto.protoDef.cb ){
 								const newarr = current_proto.protoDef.cb.call( elements, val.name, tmparr );
-								if( newarr !== undefined ) tmparr = elements[val.name] = newarr;
+								if( newarr !== undefined ) {
+									if( val.name === "__proto__" )	Object.defineProperty( elements, val.name, { value:newarr, writable:true, enumerable:true, configurable:true } );
+									else elements[val.name] = newarr;
+									tmparr = newarr;
+								}
 								//else console.log( "Warning: Received undefined for an array; keeping original array, not setting field" );
-							}else
-								elements[val.name] = tmparr;
+							}else {
+								if( val.name === "__proto__" )	Object.defineProperty( elements, val.name, { value:tmparr, writable:true, enumerable:true, configurable:true } );
+								else elements[val.name] = tmparr;
+							}
 						}
-						else
-							elements[val.name] = tmparr;
+						else {
+							if( val.name === "__proto__" )	Object.defineProperty( elements, val.name, { value:tmparr, writable:true, enumerable:true, configurable:true } );
+							else elements[val.name] = tmparr;
+						}
 					}
 					old_context.context = parse_context;
 					old_context.elements = elements;
@@ -1816,7 +2066,7 @@ JSOX.begin = function( cb, reviver ) {
 				} 
 				if( val.string )
 				{
-					rv.cls = classes.find( cls=>cls.name === val.string );
+					rv.cls = classesByName.get( val.string );
 					if( !rv.protoDef && !rv.cls ) ;
 				}
 				return (rv.protoDef||rv.cls)?rv:null;
@@ -1852,7 +2102,11 @@ JSOX.begin = function( cb, reviver ) {
 						status = false;
 					else if( string_status > 0 ) {
 						gatheringString = false;
-						if( status ) val.value_type = VALUE_STRING;
+						if( status ) {
+							val.value_type = VALUE_STRING;
+							// same state an unsplit string leaves; a field name stays WORD_POS_FIELD
+							if( parse_context != CONTEXT_OBJECT_FIELD && parse_context != CONTEXT_CLASS_FIELD ) word = WORD_POS_END;
+						}
 					}
 				}
 				if( gatheringNumber ) {
@@ -1881,7 +2135,15 @@ JSOX.begin = function( cb, reviver ) {
 					//_DEBUG_PARSING && console.log( "parsing at ", cInt, str );
 					//_DEBUG_LL && console.log( "processing: ", cInt, n, str, pos, comment, parse_context, word );
 					pos.col++;
+					// A key that is an object or an array is copied out as text here and
+					// parsed on its own once it is complete; see startComplexName().
+					if( gatheringComplexName ) {
+						countLine( cInt );
+						gatherComplexName( cInt, str );
+						continue;
+					}
 					if( comment ) {
+						countLine( cInt );
 						// set when a '/' turned out not to open a comment after all
 						let loneSolidus = false;
 						if( comment == 1 ) {
@@ -1904,7 +2166,7 @@ JSOX.begin = function( cb, reviver ) {
 						}
 						else {
 							if( cInt == 47/*'/'*/ ) comment = 0;
-							else comment = 3;
+							else if( cInt != 42/*'*'*/ ) comment = 3; // another '*' can still begin the close
 						}
 						if( !loneSolidus ) continue;
 						// Append the solidus itself, then fall through and dispatch the
@@ -1940,12 +2202,52 @@ JSOX.begin = function( cb, reviver ) {
 							status = false;
 							throwError( "fault while parsing; two values with no separator between them;", cInt );
 						}
+						// In the key position a container is the key itself, not a value and
+						// not a class body: `map{{id:1}:x}`.  The state machine has no reading
+						// for one there -- openObject()/openArray() reject it outright -- so it
+						// is copied out as text and parsed on its own afterwards.
+						// WORD_POS_FIELD is where a root object's keys are read and
+						// WORD_POS_RESET where a tagged one's are, with nothing collected
+						// either way; `{{a:1}:2}` used to slip past both and come out as
+						// `{'':2}`, while `{[1,2]:1}` faulted.
+						// A tag ahead of the bracket is part of the key too -- `map{ref[1]:x}`,
+						// `map{tag{a:1}:x}` -- so the bracket continues the token already being
+						// collected and the key's text is the tag and the container together.
+						// Without this the bracket opened a value instead and the entry was
+						// silently dropped: every one of `map{tag{a:1}:5}`, `map{ref[1]:5}` and
+						// `map{ab[AAA]:5}` came back as an empty Map.  A quoted tag is not taken
+						// this way; it does not leave `word` at WORD_POS_FIELD.
+						if( parse_context === CONTEXT_OBJECT_FIELD
+						  && ( val.string
+						     // a key's own text ends at WORD_POS_FIELD in a root object's body and
+						     // at WORD_POS_END in a tagged one's
+						     ? ( ( word === WORD_POS_FIELD || word === WORD_POS_END )
+						       && val.value_type === VALUE_STRING )
+						     : ( ( word === WORD_POS_RESET || word === WORD_POS_FIELD )
+						       && val.value_type === VALUE_UNSET ) ) ) {
+							startComplexName( str );
+							break;
+						}
 						if( cInt === 123/*'{'*/ ) openObject();
 						else openArray();
 						break;
 
 					case 58/*':'*/:
 						//_DEBUG_PARSING && console.log( "colon received...")
+						// A key copied out as text is parsed here, ahead of every branch
+						// below: those all take the collected text as the field name, and
+						// the first key of an object takes a different one from the rest,
+						// so resolving it in any of them would miss the others.
+						if( nameIsComplex ) {
+							val.name = complexName( val.string );
+							nameIsComplex = false;
+							word = WORD_POS_RESET;
+							val.string = '';
+							val.value_type = VALUE_UNSET;
+							parse_context = (parse_context===CONTEXT_OBJECT_FIELD)
+								?CONTEXT_OBJECT_FIELD_VALUE:CONTEXT_CLASS_FIELD_VALUE;
+							break;
+						}
 						if( parse_context == CONTEXT_CLASS_VALUE ) {
 							// A class-instance body is all-named or all-positional. Mixing has no reading:
 							// the loose values would have to go somewhere -- first? last? scattered into
@@ -1997,15 +2299,41 @@ JSOX.begin = function( cb, reviver ) {
 								//_DEBUG_PARSING && console.log( "don't do default;s do a revive..." );
 								}
 							} else {
+								// A key that is exactly a keyword -- `{a:1,true:2}` -- arrives here
+								// complete, with `word` already at WORD_POS_END, and that state used to be
+								// excluded: the keyword was never spelled back out as text, so `val.string`
+								// was still empty and the field name came out ''.  Several keyword keys in
+								// one object therefore collapsed onto that same '' key, the last one
+								// winning.  The first key in an object escaped it by taking the
+								// class-definition branch above, where a field name is collected as text --
+								// which is why `{true:2}` on its own looked right while `{a:1,true:2}` did
+								// not.  recoverIdent() already knows how to spell a completed keyword back
+								// out; it is only a keyword value that needs it here, since WORD_POS_END is
+								// also where a string or a closed value lands.
 								if( word != WORD_POS_RESET
-								   && word != WORD_POS_END
 								   && word != WORD_POS_FIELD
-								   && word != WORD_POS_AFTER_FIELD ) {
+								   && word != WORD_POS_AFTER_FIELD
+								   && ( word != WORD_POS_END || isKeywordValue( val.value_type ) ) ) {
 									recoverIdent( 32 );
 									// allow starting a new word
 									//status = false;
 									//throwError( `fault while parsing; unquoted keyword used as object field name (state:${word})`, cInt );
 									//break;
+								}
+								// A key that starts with '-' and continues with digits is lexed as a
+								// number, so its sign went into `negative` instead of into the text, and
+								// nothing here claimed it: the field name came out without the sign, and
+								// the flag was still set when the value was read.  `[{-1:5}]` gave
+								// `{'1':-5}` -- the key lost its sign and the value gained one -- and
+								// `map{-1:2}` gave `{'1' => -2}`.  A root `{-1:2}` escaped it by taking
+								// the class-definition branch above, where a field name is collected as
+								// text, '-' included; this is the same asymmetry that hid the keyword
+								// keys.  Only a number-shaped key reaches here with the flag set: a
+								// signed partial keyword (`[{-Infinit:1}]`) is a fault, and recoverIdent
+								// above has already thrown by now.
+								if( negative && word == WORD_POS_RESET ) {
+									val.string = '-' + val.string;
+									negative = false;
 								}
 								word = WORD_POS_RESET;
 								val.name = val.string;
@@ -2032,6 +2360,29 @@ JSOX.begin = function( cb, reviver ) {
 						//_DEBUG_PARSING && console.log( "close bracket context:", word, parse_context, val.value_type, val.string );
 						if( word == WORD_POS_END ) {
 							// allow starting a new word
+							word = WORD_POS_RESET;
+						}
+						// `Tag{}` -- an unknown tag opens as a class definition, and only something
+						// later in the body says otherwise.  The ':' handler has that recovery for
+						// `Tag{a:1}`; this close is the other half of it.  A definition with no fields
+						// names nothing and could never be instantiated, so an empty body is not one:
+						// it is a tagged object with no fields, which is exactly how `stringify` writes
+						// an empty Map.  Without this `Tag{}` produced no value at all, and the value
+						// it should have produced stayed pending, so the next one in the stream
+						// overwrote it: `foo{} foo{a:1}` and `foo{} 8` each delivered only their second
+						// value.  (`map{}` is unaffected either way -- a registered type is known at
+						// the open, so it never arrives here.)  The C parser in sack resolves it the
+						// same way.
+						if( parse_context == CONTEXT_CLASS_FIELD && current_class
+						  && !val.string && !current_class.fields.length ) {
+							function privateProto(){}
+							localFromProtoTypes.set( context_stack.last.node.current_class.name,
+													{ protoCon:privateProto.prototype.constructor
+													, cb: null, synthetic: true }
+												   );
+							elements = new privateProto();
+							parse_context = CONTEXT_OBJECT_FIELD;
+							RESET_VAL();
 							word = WORD_POS_RESET;
 						}
 						// coming back after pushing an array or sub-object will reset the contxt to FIELD, so an end with a field should still push value.
@@ -2071,6 +2422,10 @@ JSOX.begin = function( cb, reviver ) {
 							}
 						} else if( ( parse_context == CONTEXT_OBJECT_FIELD ) || ( parse_context == CONTEXT_CLASS_VALUE ) ) {
 							if( val.value_type != VALUE_UNSET ) {
+								// A bare field name with no ':' and no class to supply one: '{a}', '{"a"}',
+								// '{a:1,b}'.  This used to be stored under the key "null".
+								if( !current_class && !val.name )
+									throwError( "Object field name with no value", cInt );
 								// Only when the field did not name itself. A named body sets val.name at
 								// its colon, and this used to overwrite it, so the *last* field of
 								// `au{n,a} au{name:1,age:2}` came back as slot 0 ("n") rather than
@@ -2085,11 +2440,22 @@ JSOX.begin = function( cb, reviver ) {
 							//_DEBUG_PARSING && console.log( "close object; empty object", val, elements );
 
 								val.value_type = VALUE_OBJECT;
-								if( current_proto && current_proto.protoDef ) {
-									console.log( "SOMETHING SHOULD AHVE BEEN REPLACED HERE??", current_proto );
-									console.log( "The other version only revives on init" );
-									elements = new current_proto.protoDef.cb( elements, undefined, undefined );
-									//elements = new current_proto.protoCon( elements );
+								// The container was already built from the tag's `protoCon` when the
+								// object opened, so the type is applied; what is left is to let the
+								// reviver finish with it.  A call with no field name means exactly
+								// that, and a reviver answers it by handing the container back --
+								// `map`'s does `return this`.
+								//
+								// This used to call the reviver as a *constructor*:
+								// `new protoDef.cb( elements, undefined, undefined )`, which gave the
+								// callback a fresh plain object as `this` and the accumulator as its
+								// `field` argument.  For a `Map` that was `this.set is not a function`,
+								// so `JSOX.parse('map{}')` threw -- and `stringify` writes an empty Map
+								// as exactly `map{}`, so an empty Map could not survive a round trip.
+								// (It also logged two lines to the console on the way past.)
+								if( current_proto && current_proto.protoDef && current_proto.protoDef.cb ) {
+									const finished = current_proto.protoDef.cb.call( elements, undefined, undefined );
+									if( finished !== undefined ) elements = finished;
 								}
 								val.contains = elements;
 								val.string = "";
@@ -2231,6 +2597,9 @@ JSOX.begin = function( cb, reviver ) {
 								// this is an empty comma...
 								if( val.string || val.value_type )
 									throwError( "State error; comma in field name and/or lost the class", cInt );
+								// the previous field is complete; a bare name that follows must bring its own ':'
+								// ( '{a:1,b}' used to store "b" under the stale name "a" )
+								val.name = null;
 							}
 						} else if( parse_context == CONTEXT_CLASS_VALUE ) {
 							if( current_class ) {
@@ -2273,6 +2642,9 @@ JSOX.begin = function( cb, reviver ) {
 								objectPush();
 								RESET_VAL();
 							}
+							// the field is complete; a bare name that follows must bring its own ':'
+							// ( '{a:1,b}' used to store "b" under the stale name "a" )
+							val.name = null;
 							word = WORD_POS_RESET;
 						} else {
 							status = false;
@@ -2331,15 +2703,15 @@ JSOX.begin = function( cb, reviver ) {
 
 								break;
 							case 10://'\n':
-								pos.line++;
-								pos.col = 1;
-								// fall through to normal space handling - just updated line/col position
 							case 13://'\r':
 							case 32://' ':
 							case 0x2028://' ':
 							case 0x2029://' ':
 							case 9://'\t':
+							case 11://VT
+							case 12://FF
 							case 0xFEFF: // ZWNBS is WS though
+								countLine( cInt );
 								 //_DEBUG_WHITESPACE  && console.log( "THIS SPACE", word, parse_context, val );
 								if( parse_context === CONTEXT_UNKNOWN && word === WORD_POS_END ) { // allow collect new keyword
 									word = WORD_POS_RESET;
@@ -2597,15 +2969,15 @@ JSOX.begin = function( cb, reviver ) {
 							break;
 						}
 						case 10://'\n':
-							pos.line++;
-							pos.col = 1;
-							//falls through
 						case 32://' ':
 						case 9://'\t':
 						case 13://'\r':
+						case 11://VT
+						case 12://FF
 						case 0x2028: // LS (Line separator)
 						case 0x2029: // PS (paragraph separate)
 						case 0xFEFF://'\uFEFF':
+							countLine( cInt );
 							//_DEBUG_WHITESPACE && console.log( "Whitespace...", word, parse_context );
 							if( word == WORD_POS_END ) {
 								if( parse_context == CONTEXT_UNKNOWN ) {
@@ -2801,6 +3173,15 @@ let _parse_level = 0;
  */
 JSOX.parse = function( msg, reviver ) {
 	let parse_level = _parse_level++;
+	try {
+		return parseWithLevel( parse_level, msg, reviver );
+	} finally {
+		// release the pooled parser however this parse ended (value, throw, or no value)
+		_parse_level = parse_level;
+	}
+};
+
+function parseWithLevel( parse_level, msg, reviver ) {
 	let parser;
 	if( _parser.length <= parse_level )
 		_parser.push( Object.freeze( JSOX.begin() ) );
@@ -2831,12 +3212,20 @@ JSOX.parse = function( msg, reviver ) {
 			}
 			return reviver.call(holder, key, value);
 		}({'': value}, '')) : value;
-		_parse_level--;
 		return value;
 	}
+	// finalError() throws for a truncated document (open string, comment or container).
 	parser.finalError();
+	// Nothing but whitespace is the same absence of input JSON.parse('') throws for
+	// ("Unexpected end of JSON input"), and sack.vfs's parser throws here too; handing
+	// back undefined made it indistinguishable from a successful parse of 'undefined'.
+	if( !msg.trim().length )
+		throw new Error( "No value in document" );
+	// A document that is only comments did say something -- nothing -- and the '//'
+	// case is deliberately a warning rather than an error (see finalError), so it
+	// still comes back as undefined.
 	return undefined;
-};
+}
 
 
 function this_value() {/*//_DEBUG_STRINGIFY&&console.log( "this:", this, "valueof:", this&&this.valueOf() );*/ 
@@ -2865,6 +3254,8 @@ JSOX.defineClass = function( name, obj ) {
 		   , tag:denormKeys.toString()
 		   , proto : Object.getPrototypeOf(obj)
 		   , fields : Object.keys(obj) } );
+	// first definition of a tag wins, which is what the old find() scan did
+	if( !commonClassesByTag.has( cls.tag ) ) commonClassesByTag.set( cls.tag, cls );
 	for(let n = 1; n < cls.fields.length; n++) {
 		if( cls.fields[n] < cls.fields[n-1] ) {
 			let tmp = cls.fields[n-1];
@@ -2958,6 +3349,10 @@ JSOX.registerToFrom = function( prototypeName, prototype/*, to, from*/ ) {
  */
 JSOX.stringifier = function() {
 	let classes = [];
+	// classes indexed by prototype and by field tag, so matchObject() is a lookup
+	// instead of a scan of every defined class.
+	let classesByProto = new Map();
+	let classesByTag = new Map();
 	let useQuote = '"';
 
 	let fieldMap = new WeakMap();
@@ -3069,65 +3464,62 @@ JSOX.stringifier = function() {
 		} );
 	   
 		toProtoTypes.set( Uint8Array.prototype, { external:true, name:"u8"
-		    , cb:function() { return "["+getIdentifier(base64ArrayBuffer$1(this.buffer))+"]" }
+		    , cb:function() { return "["+getIdentifier(base64ArrayView(this))+"]" }
 		} );
 		toProtoTypes.set( Uint8ClampedArray.prototype, { external:true, name:"cu8"
-		    , cb:function() { return "["+getIdentifier(base64ArrayBuffer$1(this.buffer))+"]" }
+		    , cb:function() { return "["+getIdentifier(base64ArrayView(this))+"]" }
 		} );
 		toProtoTypes.set( Int8Array.prototype, { external:true, name:"s8"
-		    , cb:function() { return "["+getIdentifier(base64ArrayBuffer$1(this.buffer))+"]" }
+		    , cb:function() { return "["+getIdentifier(base64ArrayView(this))+"]" }
 		} );
 		toProtoTypes.set( Uint16Array.prototype, { external:true, name:"u16"
-		    , cb:function() { return "["+getIdentifier(base64ArrayBuffer$1(this.buffer))+"]" }
+		    , cb:function() { return "["+getIdentifier(base64ArrayView(this))+"]" }
 		} );
 		toProtoTypes.set( Int16Array.prototype, { external:true, name:"s16"
-		    , cb:function() { return "["+getIdentifier(base64ArrayBuffer$1(this.buffer))+"]" }
+		    , cb:function() { return "["+getIdentifier(base64ArrayView(this))+"]" }
 		} );
 		toProtoTypes.set( Uint32Array.prototype, { external:true, name:"u32"
-		    , cb:function() { return "["+getIdentifier(base64ArrayBuffer$1(this.buffer))+"]" }
+		    , cb:function() { return "["+getIdentifier(base64ArrayView(this))+"]" }
 		} );
 		toProtoTypes.set( Int32Array.prototype, { external:true, name:"s32"
-		    , cb:function() { return "["+getIdentifier(base64ArrayBuffer$1(this.buffer))+"]" }
+		    , cb:function() { return "["+getIdentifier(base64ArrayView(this))+"]" }
 		} );
 		/*
 		if( typeof Uint64Array != "undefined" )
 			toProtoTypes.set( Uint64Array.prototype, { external:true, name:"u64"
-			    , cb:function() { return "["+getIdentifier(base64ArrayBuffer(this.buffer))+"]" }
+			    , cb:function() { return "["+getIdentifier(base64ArrayView(this))+"]" }
 			} );
 		if( typeof Int64Array != "undefined" )
 			toProtoTypes.set( Int64Array.prototype, { external:true, name:"s64"
-			    , cb:function() { return "["+getIdentifier(base64ArrayBuffer(this.buffer))+"]" }
+			    , cb:function() { return "["+getIdentifier(base64ArrayView(this))+"]" }
 			} );
 		*/
 		toProtoTypes.set( Float32Array.prototype, { external:true, name:"f32"
-		    , cb:function() { return "["+getIdentifier(base64ArrayBuffer$1(this.buffer))+"]" }
+		    , cb:function() { return "["+getIdentifier(base64ArrayView(this))+"]" }
 		} );
 		toProtoTypes.set( Float64Array.prototype, { external:true, name:"f64"
-		    , cb:function() { return "["+getIdentifier(base64ArrayBuffer$1(this.buffer))+"]" }
+		    , cb:function() { return "["+getIdentifier(base64ArrayView(this))+"]" }
 		} );
 		toProtoTypes.set( Float64Array.prototype, { external:true, name:"f64"
-		    , cb:function() { return "["+getIdentifier(base64ArrayBuffer$1(this.buffer))+"]" }
+		    , cb:function() { return "["+getIdentifier(base64ArrayView(this))+"]" }
 		} );
 	   
 		toProtoTypes.set( RegExp.prototype, mapToJSOX = { external:true, name:"regex"
 		    , cb:function(o,stringifier){
-				return "'"+escape(this.source)+"'";
+				// No flags: emit the bare source (the pre-1.2.129 encoding, readable by
+				// older parsers).  With flags: /source/flags.  Unambiguous because
+				// RegExp.prototype.source always escapes '/', so a bare source can never
+				// begin with '/'.
+				if( !this.flags )
+					return "'"+JSOX.escape(this.source)+"'";
+				return "'/"+JSOX.escape(this.source)+'/'+JSOX.escape(this.flags)+"'";
 			}
 		} );
-		fromProtoTypes.set( "regex", { protoCon:RegExp, cb:function (field,val){
-			return new RegExp( this );
-		} } );
 
 		toProtoTypes.set( Map.prototype, mapToJSOX = { external:true, name:"map"
 		    , cb:null
 		} );
-		fromProtoTypes.set( "map", { protoCon:Map, cb:function (field,val){
-			if( field ) {
-				this.set( field, val );
-				return undefined;
-			}
-			return this;
-		} } );
+		initFromPrototypes();
 	   
 		toProtoTypes.set( Array.prototype, arrayToJSOX = { external:false, name:Array.prototype.constructor.name
 		    , cb: null		    
@@ -3164,6 +3556,9 @@ JSOX.stringifier = function() {
 				}
 			}
 			if( cls.proto === Object.getPrototypeOf( {} ) ) cls.proto = null;
+			// first definition wins for both keys, matching the old find() scans
+			if( cls.proto && !classesByProto.has( cls.proto ) ) classesByProto.set( cls.proto, cls );
+			if( !classesByTag.has( cls.tag ) ) classesByTag.set( cls.tag, cls );
 		},
 		setDefaultObjectToJSOX( cb ) { objectToJSOX = cb; },
 		isEncoding(o) {
@@ -3230,9 +3625,7 @@ JSOX.stringifier = function() {
 		let k;
 		let cls;
 		let prt = Object.getPrototypeOf(o);
-		cls = classes.find( cls=>{
-			if( cls.proto && cls.proto === prt ) return true;
-		} );
+		cls = prt?classesByProto.get( prt ):undefined;
 		if( cls ) return cls;
 
 		if( classes.length || commonClasses.length ) {
@@ -3252,13 +3645,9 @@ JSOX.stringifier = function() {
 				}
 				k = denormKeys.toString();
 			}
-			cls = classes.find( cls=>{
-				if( cls.tag === k ) return true;
-			} );
+			cls = classesByTag.get( k );
 			if( !cls )
-				cls = commonClasses.find( cls=>{
-					if( cls.tag === k ) return true;
-				} );
+				cls = commonClassesByTag.get( k );
 		}
 		return cls;
 	}
@@ -3346,7 +3735,7 @@ JSOX.stringifier = function() {
 			return str( "", {"":object} );
 		} finally {
 			depth--;
-			if( !depth ) commonClasses.length = 0;
+			if( !depth ) { commonClasses.length = 0; commonClassesByTag.clear(); }
 			if( restoreSort !== undefined ) sortFields = restoreSort;
 			if( restoreQuote !== undefined ) useQuote = restoreQuote;
 		}
@@ -3370,7 +3759,7 @@ JSOX.stringifier = function() {
 
 				// The value is an array. Stringify every element. Use null as a placeholder
 				// for non-JSOX values.
-			
+				gap += indent;
 				for (let i = 0; i < this.length; i += 1) {
 					path[thisNodeNameIndex] = i;
 					partial[i] = str(i, this) || "null";
@@ -3393,21 +3782,48 @@ JSOX.stringifier = function() {
 							, "]"
 						].join("")
 						: "[" + partial.join(",") + "]" );
+				gap = mind;
 				return v;
 			} 
 			function mapToObject(){
 				//_DEBUG_PARSING_DETAILS && console.log( "---------- NEW MAP -------------" );
 				let tmp = {tmp:null};
+				let keyHolder = {key:null};
 				let out = '{';
 				let first = true;
 				//console.log( "CONVERT:", map);
 				for (let [key, value] of this) {
 					//console.log( "er...", key, value )
+					// A map is written as `map{field:value}`, and a field name is text, so a
+					// key that is not a string comes back as one: a 1 key parses back as '1'.
+					// A key that has no text form is written as the value itself -- the
+					// parser takes the bracket as the quote, copies the key out and parses it
+					// back.  Such a key used to reach getIdentifier() and fail inside it with
+					// `s.includes is not a function` for an object, while an array was
+					// spelled out as its elements, so [1,2] and [12] both became the key
+					// "12" and one of the two entries was lost.
+					let keyText = null;
+					if( typeof key === 'boolean' || typeof key === 'bigint'
+					  || ( typeof key === 'number' && isNaN( key ) ) )
+						key = String( key );
+					else if( key !== null && typeof key === 'object' ) {
+						keyHolder.key = key;
+						keyText = str( "key", keyHolder );
+					}
+					else if( typeof key !== 'string' && typeof key !== 'number' )
+						// null and undefined are the awkward pair: `map{null:1}` is already a
+						// keyword key, which is the string 'null', so the value form cannot be
+						// told apart from it.  A symbol or a function has no encoding at all.
+						throw new TypeError( "JSOX.stringify: a Map key must be a string, number,"
+							+ " boolean, bigint, object or array; a "
+							+ ( key === null ? "null" : typeof key )
+							+ " key has nothing to write that reads back as itself" );
 					tmp.tmp = value;
 					let thisNodeNameIndex = path.length;
 					path[thisNodeNameIndex] = key;
 							
-					out += (first?"":",") + getIdentifier(key) +':' + str("tmp", tmp);
+					out += (first?"":",") + ( keyText === null ? getIdentifier(key) : keyText )
+						+':' + str("tmp", tmp);
 					path.length = thisNodeNameIndex;
 					first = false;
 				}
@@ -3463,7 +3879,8 @@ JSOX.stringifier = function() {
 			// obtain a replacement value.
 
 			if (typeof rep === "function") {
-				isValue = false;
+				// the result is a plain value: a string it returns is quoted below like
+				// any other, unlike converter output, which is already encoded text.
 				value = rep.call(holder, key, value);
 			}
 				//console.log( "PROTOTYPE:", Object.getPrototypeOf( value ) )
@@ -3692,10 +4109,15 @@ JSOX.stringifier = function() {
 	}
 	Object.freeze( decodings$1 );
 	
+	// base64 of just the bytes a typed array view covers, not its whole buffer.
+	function base64ArrayView(view) {
+		return base64ArrayBuffer$1( new Uint8Array( view.buffer, view.byteOffset, view.byteLength ) );
+	}
+
 	function base64ArrayBuffer$1(arrayBuffer) {
 		let base64    = '';
 	
-		let bytes         = new Uint8Array(arrayBuffer);
+		let bytes         = (arrayBuffer instanceof Uint8Array)?arrayBuffer:new Uint8Array(arrayBuffer);
 		let byteLength    = bytes.byteLength;
 		let byteRemainder = byteLength % 3;
 		let mainLength    = byteLength - byteRemainder;
@@ -4489,6 +4911,27 @@ function	Shuffle( numbers, count, RNG )
 	return x;
 }
 
+
+
+/*
+ * Suffler( { salt() { } } ) 
+ *    returns object {
+ *        shuffle( deck [, count] );
+ *    }
+ *   returns a conditioned RNG with a list of cards to shuffle, the same array
+ *   shuffle takes the array of things to shuffle, and an option count of cards to deal back from the deck.
+ *
+ * Example 1: 
+ *    // repeatable deck shuffle...
+ *    // every time creates a fresh deck of cards to shuffle with a seed...
+ * const numbers = getArrayWith( 3000, [ { value: 500, count:2  }, {value:100, count:3}, {value:1, 300} ] );
+ * new Shuffler( { salt: (salt)=>{salt.push( "my salt" );} ).shuffle( numbers )
+ * const win = numbers[next_card];
+ *
+ * Example 2: make an array filled with 1-N, and shuffle it.
+ * const numbers = Array.from({ length: N }, (_, i) => i + 1)
+ * new Shuffler( { salt: (salt)=>{salt.push( "my salt" );} ).shuffle( numbers )
+ */
 function Shuffler( opts ) {
 	var RNG;
 	if( opts && opts.salt ) {
@@ -5299,7 +5742,10 @@ let found = null;
 				}
 			}
 			return fetch(event.request).catch( (err)=>{
-				console.log( "thrown error isn't caught by paernt?", err );
+				// say which request failed, and fail it as a network error: returning nothing
+				// here was reported as "Failed to convert value to 'Response'" instead
+				console.log( "fetch failed:", event.request.url, err );
+				return Response.error();
 			} );
 		})()
 	);
