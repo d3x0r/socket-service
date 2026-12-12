@@ -203,7 +203,10 @@ let found = null;
 				}
 			}
 			return fetch(event.request).catch( (err)=>{
-				console.log( "thrown error isn't caught by paernt?", err );
+				// say which request failed, and fail it as a network error: returning nothing
+				// here was reported as "Failed to convert value to 'Response'" instead
+				console.log( "fetch failed:", event.request.url, err );
+				return Response.error();
 			} );
 		})()
 	);
